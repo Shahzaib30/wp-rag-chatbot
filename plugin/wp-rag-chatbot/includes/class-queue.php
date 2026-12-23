@@ -18,13 +18,21 @@ defined( 'ABSPATH' ) || exit;
  * Every write that queues a row gives it a new random version. The sender passes back the rows as due()
  * returned them, and only a row whose version is unchanged is marked, so a post queued again while its
  * batch was in flight stays queued.
+ *
+ * An upsert can end up failed. A delete never does: content that may no longer be shown has to leave the index.
  */
 final class Queue {
 
 	/**
-	 * Seconds to wait after the first, second, third and fourth failure. The fifth is final.
+	 * Seconds to wait after the first, second, third and fourth failure. The fifth is final for an upsert;
+	 * a delete goes on at the last delay, and counts as stuck.
 	 */
 	private const DELAYS = array( 60, 300, 1800, 7200 );
+
+	/**
+	 * The most the attempts column holds.
+	 */
+	private const MAX_ATTEMPTS = 255;
 
 	/**
 	 * Queues a post, replacing whatever was queued for it.
@@ -74,7 +82,7 @@ final class Queue {
 		$now          = self::now();
 		$version      = self::new_version();
 		$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
-		$where        = $wpdb->prepare( "post_status = 'publish' AND post_password = '' AND post_type IN ( {$placeholders} )", $types ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
+		$where        = $wpdb->prepare( "post_status = 'publish' AND LENGTH( post_password ) = 0 AND post_type IN ( {$placeholders} )", $types ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
 
 		$wpdb->query(
 			$wpdb->prepare(
@@ -121,6 +129,48 @@ final class Queue {
 			)
 		);
 		// phpcs:enable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+	}
+
+	/**
+	 * Turns every upsert whose post may not be in the index into a pending delete, in one statement. It
+	 * catches changes made without the hooks: while the plugin was off, or straight in the database.
+	 *
+	 * @return int The number of rows changed.
+	 */
+	public static function reconcile(): int {
+		global $wpdb;
+
+		$types = array_values( array_intersect( (array) Options::get( 'post_types' ), Post_Watcher::public_types() ) );
+		// NOT IN needs a member, and no post has the empty type.
+		$types        = array() === $types ? array( '' ) : $types;
+		$now          = self::now();
+		$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
+
+		// LENGTH(), because MySQL takes a password of spaces to equal ''.
+		// phpcs:disable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The sniff cannot count an array of replacements.
+		$changed = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE %i AS q LEFT JOIN %i AS p ON p.ID = q.post_id
+				SET q.action = 'delete', q.status = 'pending', q.attempts = 0, q.next_attempt_at = %s, q.last_error = '', q.updated_at = %s, q.version = %d
+				WHERE q.action = 'upsert' AND ( p.ID IS NULL OR p.post_status <> 'publish' OR LENGTH( p.post_password ) > 0 OR p.post_type NOT IN ( {$placeholders} ) )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
+				array_merge( array( Schema::table( 'queue' ), $wpdb->posts, $now, $now, self::new_version() ), $types )
+			)
+		);
+		// phpcs:enable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		return (int) $changed;
+	}
+
+	/**
+	 * Returns what is queued for a post: upsert, delete or null. Null too when the query fails, which
+	 * $wpdb->last_error tells apart.
+	 *
+	 * @param int $post_id The post.
+	 */
+	public static function action( int $post_id ): ?string {
+		global $wpdb;
+
+		return $wpdb->get_var( $wpdb->prepare( 'SELECT action FROM %i WHERE post_id = %d', Schema::table( 'queue' ), $post_id ) );
 	}
 
 	/**
@@ -181,20 +231,21 @@ final class Queue {
 	}
 
 	/**
-	 * Records a failure that may pass: each waits longer, and the fifth marks the row failed.
+	 * Records a failure that may pass: each waits longer, and the fifth marks an upsert failed. A delete
+	 * stays pending and is tried again for as long as it takes.
 	 *
 	 * @param object[] $rows  Rows as due() returned them.
 	 * @param string   $error What went wrong, shown to administrators.
 	 */
 	public static function mark_retry( array $rows, string $error ): void {
 		foreach ( $rows as $row ) {
-			$attempts = (int) $row->attempts + 1;
+			$attempts = min( (int) $row->attempts + 1, self::MAX_ATTEMPTS );
 			$delay    = self::DELAYS[ min( $attempts, count( self::DELAYS ) ) - 1 ];
 
 			self::change(
 				$row,
 				array(
-					'status'          => $attempts > count( self::DELAYS ) ? 'failed' : 'pending',
+					'status'          => 'delete' !== $row->action && $attempts > count( self::DELAYS ) ? 'failed' : 'pending',
 					'attempts'        => $attempts,
 					'next_attempt_at' => gmdate( 'Y-m-d H:i:s', time() + $delay ),
 					'last_error'      => self::clip( $error ),
@@ -205,12 +256,17 @@ final class Queue {
 	}
 
 	/**
-	 * Records a failure that retrying cannot fix.
+	 * Records a failure that retrying cannot fix. A delete is retried all the same.
 	 *
 	 * @param object $row   A row as due() returned it.
 	 * @param string $error What went wrong, shown to administrators.
 	 */
 	public static function mark_failed( object $row, string $error ): void {
+		if ( 'delete' === $row->action ) {
+			self::mark_retry( array( $row ), $error );
+			return;
+		}
+
 		self::change(
 			$row,
 			array(
@@ -248,9 +304,10 @@ final class Queue {
 	}
 
 	/**
-	 * Returns the number of rows in each status.
+	 * Returns the number of rows in each status, and as stuck_deletes how many pending deletes have failed
+	 * five times or more.
 	 *
-	 * @return array{pending: int, sent: int, failed: int}
+	 * @return array{pending: int, sent: int, failed: int, stuck_deletes: int}
 	 */
 	public static function counts(): array {
 		global $wpdb;
@@ -263,6 +320,9 @@ final class Queue {
 		foreach ( $wpdb->get_results( $wpdb->prepare( 'SELECT status, COUNT(*) AS total FROM %i GROUP BY status', Schema::table( 'queue' ) ) ) as $row ) {
 			$counts[ $row->status ] = (int) $row->total;
 		}
+		$counts['stuck_deletes'] = (int) $wpdb->get_var(
+			$wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE action = 'delete' AND attempts > %d", Schema::table( 'queue' ), count( self::DELAYS ) )
+		);
 
 		return $counts;
 	}
@@ -343,7 +403,7 @@ final class Queue {
 	 * @param string $error The message.
 	 */
 	private static function clip( string $error ): string {
-		return mb_substr( mb_scrub( $error, 'UTF-8' ), 0, 255, 'UTF-8' );
+		return mb_substr( wp_check_invalid_utf8( $error, true ), 0, 255, 'UTF-8' );
 	}
 
 	/**

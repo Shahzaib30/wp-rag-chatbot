@@ -20,6 +20,11 @@ final class Post_Watcher {
 	public static function register(): void {
 		// Fires after terms and meta are saved too.
 		add_action( 'wp_after_insert_post', array( self::class, 'sync' ) );
+		// The hook above is skipped when a caller defers it and then gives up, as the REST API does when
+		// terms or meta are refused. These two run inside the save, and only ever queue deletes.
+		add_action( 'post_updated', array( self::class, 'withdraw' ) );
+		// Runs before core can return early (a missing page template), and for wp_publish_post() and set_post_type().
+		add_action( 'clean_post_cache', array( self::class, 'withdraw' ) );
 		add_action( 'trashed_post', array( self::class, 'remove' ) );
 		add_action( 'deleted_post', array( self::class, 'remove' ) );
 		// The first save of the settings adds the option instead of updating it.
@@ -74,7 +79,29 @@ final class Post_Watcher {
 	 * @param int $post_id The post.
 	 */
 	public static function remove( int $post_id ): void {
-		if ( Queue::has( $post_id ) ) {
+		global $wpdb;
+
+		// An unknown delete is harmless, so a queue that cannot be read gets one too.
+		if ( Queue::has( $post_id ) || '' !== $wpdb->last_error ) {
+			Queue::enqueue( $post_id, 'delete' );
+		}
+	}
+
+	/**
+	 * Queues a delete when an upsert is queued or sent for a post that may no longer be indexed. It runs
+	 * often, so a delete already queued is left to wait out its retries.
+	 *
+	 * @param int $post_id The post.
+	 */
+	public static function withdraw( int $post_id ): void {
+		global $wpdb;
+
+		$post = get_post( $post_id );
+		if ( $post && self::is_indexable( $post ) ) {
+			return;
+		}
+
+		if ( 'upsert' === Queue::action( $post_id ) || '' !== $wpdb->last_error ) {
 			Queue::enqueue( $post_id, 'delete' );
 		}
 	}

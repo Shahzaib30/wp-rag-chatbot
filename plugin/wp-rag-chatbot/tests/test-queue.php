@@ -176,6 +176,105 @@ class WPRAG_Queue_Test extends WPRAG_TestCase {
 		$this->assertSame( array(), Queue::due() );
 	}
 
+	public function test_a_delete_never_fails() {
+		Queue::enqueue( 1, 'delete' );
+
+		for ( $i = 1; $i <= 7; $i++ ) {
+			$this->set( 1, array( 'next_attempt_at' => '2026-01-01 00:00:00' ) );
+			Queue::mark_retry( array( $this->read( 1 ) ), "boom $i" );
+			$this->assertSame( $i >= 5 ? 1 : 0, Queue::counts()['stuck_deletes'] );
+		}
+
+		$row = $this->row( 1 );
+		$this->assertSame( 'pending', $row->status );
+		$this->assertSame( '7', $row->attempts );
+		$this->assertSame( 'boom 7', $row->last_error );
+		$this->assertEqualsWithDelta( time() + 7200, strtotime( $row->next_attempt_at . ' UTC' ), 5 );
+		$this->assertSame( 0, Queue::counts()['failed'] );
+	}
+
+	public function test_mark_failed_on_a_delete_retries_it_instead() {
+		Queue::enqueue( 1, 'delete' );
+
+		Queue::mark_failed( $this->read( 1 ), 'refused' );
+
+		$this->assertSame( 'pending', $this->row( 1 )->status );
+		$this->assertSame( '1', $this->row( 1 )->attempts );
+		$this->assertSame( 'refused', $this->row( 1 )->last_error );
+	}
+
+	public function test_attempts_stop_at_the_columns_limit() {
+		Queue::enqueue( 1, 'delete' );
+		$this->set( 1, array( 'attempts' => 255 ) );
+
+		Queue::mark_retry( array( $this->read( 1 ) ), 'boom' );
+
+		$this->assertSame( '255', $this->row( 1 )->attempts );
+		$this->assertSame( 'boom', $this->row( 1 )->last_error );
+		$this->assertSame( array(), Queue::due() );
+	}
+
+	public function test_an_upsert_that_failed_is_not_a_stuck_delete() {
+		Queue::enqueue( 1, 'upsert' );
+		$this->set( 1, array( 'attempts' => 5 ) );
+
+		$this->assertSame( 0, Queue::counts()['stuck_deletes'] );
+	}
+
+	public function test_an_error_with_invalid_utf8_is_stored() {
+		Queue::enqueue( 1, 'upsert' );
+
+		Queue::mark_failed( $this->read( 1 ), "bad \xC3 byte" );
+
+		$this->assertSame( 'failed', $this->row( 1 )->status );
+		$this->assertNotFalse( mb_check_encoding( $this->row( 1 )->last_error, 'UTF-8' ) );
+	}
+
+	public function test_reconcile_turns_upserts_that_may_not_stay_into_deletes() {
+		global $wpdb;
+		$keep    = self::factory()->post->create();
+		$changes = array(
+			'draft'    => array( 'post_status' => 'draft' ),
+			'private'  => array( 'post_status' => 'private' ),
+			'password' => array( 'post_password' => 'secret' ),
+			'spaces'   => array( 'post_password' => ' ' ),
+			'type'     => array( 'post_type' => 'wprag_gone' ),
+		);
+		$ids     = array();
+		foreach ( $changes as $name => $change ) {
+			$ids[ $name ] = self::factory()->post->create();
+		}
+		$ids['gone'] = 999999;
+		Queue::enqueue( $ids['gone'], 'upsert' );
+		Queue::mark_sent( Queue::due( 100 ) );
+		$this->set( $ids['draft'], array( 'status' => 'failed' ) );
+		$known_delete = self::factory()->post->create( array( 'post_status' => 'draft' ) );
+		Queue::enqueue( $known_delete, 'delete' );
+		$before = $this->row( $keep );
+		// Behind the hooks' backs.
+		foreach ( $changes as $name => $change ) {
+			$wpdb->update( $wpdb->posts, $change, array( 'ID' => $ids[ $name ] ) );
+		}
+
+		$this->assertSame( count( $ids ), Queue::reconcile() );
+
+		foreach ( $ids as $name => $id ) {
+			$this->assertSame( 'delete', $this->row( $id )->action, $name );
+			$this->assertSame( 'pending', $this->row( $id )->status, $name );
+		}
+		$this->assertEquals( $before, $this->row( $keep ) );
+		$this->assertSame( 0, Queue::reconcile() );
+	}
+
+	public function test_reconcile_with_no_selected_type_removes_everything() {
+		$id = self::factory()->post->create();
+		update_option( 'wprag_settings', array( 'post_types' => array() ) );
+		Queue::enqueue( $id, 'upsert' );
+
+		$this->assertSame( 1, Queue::reconcile() );
+		$this->assertSame( 'delete', $this->row( $id )->action );
+	}
+
 	public function test_mark_failed_and_retry_failed() {
 		Queue::enqueue( 1, 'upsert' );
 		Queue::enqueue( 2, 'upsert' );
@@ -186,9 +285,10 @@ class WPRAG_Queue_Test extends WPRAG_TestCase {
 		$this->assertSame( str_repeat( 'é', 255 ), $this->row( 1 )->last_error );
 		$this->assertSame(
 			array(
-				'pending' => 1,
-				'sent'    => 0,
-				'failed'  => 2,
+				'pending'       => 1,
+				'sent'          => 0,
+				'failed'        => 2,
+				'stuck_deletes' => 0,
 			),
 			Queue::counts()
 		);

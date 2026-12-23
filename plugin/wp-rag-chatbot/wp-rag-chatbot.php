@@ -32,4 +32,6 @@ spl_autoload_register(
 );
 
 register_activation_hook( __FILE__, array( WPRAG\Schema::class, 'install' ) );
+// After the install: posts may have changed while the plugin was off.
+register_activation_hook( __FILE__, array( WPRAG\Queue::class, 'reconcile' ) );
 add_action( 'plugins_loaded', array( WPRAG\Plugin::class, 'boot' ) );

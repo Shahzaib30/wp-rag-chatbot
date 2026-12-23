@@ -127,6 +127,127 @@ class WPRAG_Post_Watcher_Test extends WPRAG_TestCase {
 		$this->assertSame( 'delete', $this->row( $id )->action );
 	}
 
+	private function sent_post( array $args = array() ): int {
+		$id = $this->publish( $args );
+		Queue::mark_sent( Queue::due( 100 ) );
+
+		return $id;
+	}
+
+	public function test_an_update_with_deferred_after_hooks_queues_a_delete() {
+		$id = $this->sent_post();
+
+		wp_update_post(
+			array(
+				'ID'          => $id,
+				'post_status' => 'private',
+			),
+			false,
+			false
+		);
+
+		$this->assertSame( 'delete', $this->row( $id )->action );
+		$this->assertSame( 'pending', $this->row( $id )->status );
+	}
+
+	public function test_an_update_with_deferred_after_hooks_queues_no_upsert() {
+		$id = $this->publish( array( 'post_status' => 'draft' ) );
+
+		wp_update_post(
+			array(
+				'ID'          => $id,
+				'post_status' => 'publish',
+			),
+			false,
+			false
+		);
+
+		$this->assertNull( $this->row( $id ) );
+	}
+
+	public function test_a_rest_update_that_fails_after_saving_queues_a_delete() {
+		register_post_meta(
+			'post',
+			'wprag_locked',
+			array(
+				'type'          => 'string',
+				'single'        => true,
+				'show_in_rest'  => true,
+				'auth_callback' => '__return_false',
+			)
+		);
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$id = $this->sent_post();
+
+		$request = new WP_REST_Request( 'POST', "/wp/v2/posts/$id" );
+		$request->set_param( 'status', 'private' );
+		$request->set_param( 'meta', array( 'wprag_locked' => 'x' ) );
+		$response = rest_get_server()->dispatch( $request );
+		unregister_post_meta( 'post', 'wprag_locked' );
+
+		$this->assertTrue( $response->is_error() );
+		$this->assertSame( 'private', get_post_status( $id ) );
+		$this->assertSame( 'delete', $this->row( $id )->action );
+	}
+
+	public function test_an_update_that_errors_on_a_missing_page_template_queues_a_delete() {
+		$id = $this->sent_post( array( 'post_type' => 'page' ) );
+		// As after a theme switch. Core saves the row, then returns before its update hooks.
+		update_post_meta( $id, '_wp_page_template', 'gone.php' );
+
+		$result = wp_update_post(
+			array(
+				'ID'            => $id,
+				'post_password' => 'secret',
+			),
+			true
+		);
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'delete', $this->row( $id )->action );
+	}
+
+	public function test_a_queued_delete_is_not_queued_again_by_cache_cleaning() {
+		$id = $this->sent_post();
+		$this->update( $id, array( 'post_status' => 'draft' ) );
+		$version = $this->row( $id )->version;
+
+		clean_post_cache( $id );
+
+		$this->assertSame( $version, $this->row( $id )->version );
+	}
+
+	public function test_a_delete_is_queued_when_the_queue_cannot_be_read() {
+		global $wpdb;
+		$id    = $this->publish( array( 'post_status' => 'draft' ) );
+		$break = static function ( $query ) {
+			return str_starts_with( $query, 'SELECT' ) && str_contains( $query, 'wprag_queue' ) ? 'SELECT broken FROM' : $query;
+		};
+
+		foreach ( array( 'remove', 'withdraw' ) as $method ) {
+			Queue::forget_all();
+			$suppressed = $wpdb->suppress_errors( true );
+			add_filter( 'query', $break );
+			Post_Watcher::$method( $id );
+			remove_filter( 'query', $break );
+			$wpdb->suppress_errors( $suppressed );
+
+			$this->assertSame( 'delete', $this->row( $id )->action, $method );
+		}
+	}
+
+	public function test_activation_reconciles_the_queue() {
+		global $wpdb;
+		$id = $this->sent_post();
+		$wpdb->update( $wpdb->posts, array( 'post_status' => 'draft' ), array( 'ID' => $id ) );
+		wp_cache_delete( $id, 'posts' );
+
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core's activation hook.
+		do_action( 'activate_' . plugin_basename( WPRAG_FILE ) );
+
+		$this->assertSame( 'delete', $this->row( $id )->action );
+	}
+
 	public function test_is_indexable() {
 		$post = get_post( $this->publish() );
 		$this->assertTrue( Post_Watcher::is_indexable( $post ) );
