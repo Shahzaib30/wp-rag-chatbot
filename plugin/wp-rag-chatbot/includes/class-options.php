@@ -132,6 +132,13 @@ final class Options {
 	}
 
 	/**
+	 * Removes the saved key. A key set by the constant stays.
+	 */
+	public static function delete_api_key(): void {
+		delete_option( self::KEY_OPTION );
+	}
+
+	/**
 	 * Returns the backend's address as browsers use it.
 	 */
 	public static function backend_url(): string {
