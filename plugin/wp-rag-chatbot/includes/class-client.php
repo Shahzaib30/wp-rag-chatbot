@@ -219,8 +219,8 @@ final class Client {
 
 		$code = $data['error']['code'] ?? null;
 
-		// The length limit also keeps out an echoed API key.
-		if ( $status >= 400 && is_string( $code ) && preg_match( '/\A[a-z0-9_]{1,64}\z/', $code ) ) {
+		// The length limit also keeps out an echoed API key, or the 64 characters of its secret.
+		if ( $status >= 400 && is_string( $code ) && preg_match( '/\A[a-z0-9_]{1,40}\z/', $code ) ) {
 			return self::error( $code, $status );
 		}
 

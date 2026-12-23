@@ -33,6 +33,41 @@ final class Admin {
 	private const AJAX_NONCE = 'wprag_admin';
 
 	/**
+	 * The error codes that may be put into an address or an answer. Any other, which only the backend
+	 * can have made up, becomes GENERIC_CODE.
+	 */
+	private const CODES = array(
+		'invalid_key',
+		'invalid_request',
+		'too_large',
+		'not_found',
+		'quota_exceeded',
+		'too_many_chats',
+		'internal_error',
+		'missing_fields',
+		'url_not_allowed',
+		'rejected',
+		'locked',
+		'render_failed',
+		'wprag_unreachable',
+		'wprag_bad_response',
+		'wprag_bad_request',
+		'wprag_not_configured',
+	);
+
+	private const GENERIC_CODE = 'wprag_error';
+
+	/**
+	 * The query arguments that carry what a save reports.
+	 */
+	private const NOTICE_ARGS = array( 'wprag_saved', 'wprag_bad_key', 'wprag_bad_url', 'wprag_push_error' );
+
+	/**
+	 * The most characters of a title or a reason from the backend that are passed on.
+	 */
+	private const MAX_TEXT = 200;
+
+	/**
 	 * Registers the hooks. Nothing is translated here: it is too early.
 	 */
 	public static function register(): void {
@@ -40,6 +75,19 @@ final class Admin {
 		add_action( 'admin_enqueue_scripts', array( self::class, 'enqueue' ) );
 		add_action( 'admin_post_' . self::SAVE_ACTION, array( self::class, 'handle_save' ) );
 		add_action( 'wp_ajax_wprag_test_connection', array( self::class, 'test_connection' ) );
+		foreach ( array( 'start', 'tick', 'status', 'retry', 'dismiss' ) as $name ) {
+			add_action( 'wp_ajax_wprag_index_' . $name, array( self::class, 'ajax_index_' . $name ) );
+		}
+		add_filter( 'removable_query_args', array( self::class, 'removable_query_args' ) );
+	}
+
+	/**
+	 * Takes the notices out of the address bar, so that reloading does not repeat them.
+	 *
+	 * @param string[] $args The names WordPress removes.
+	 */
+	public static function removable_query_args( array $args ): array {
+		return array_merge( $args, self::NOTICE_ARGS );
 	}
 
 	/**
@@ -74,7 +122,7 @@ final class Admin {
 					/* translators: %s: the site's name as the chat service knows it. */
 					'connected' => __( 'Connected. The chat service knows this site as %s.', 'wp-rag-chatbot' ),
 					'failed'    => __( 'The test could not be run. Reload the page and try again.', 'wp-rag-chatbot' ),
-				),
+				) + self::index_texts(),
 			)
 		);
 	}
@@ -92,6 +140,17 @@ final class Admin {
 			'wprag_not_configured' => __( 'Enter the backend address and an API key, then save.', 'wp-rag-chatbot' ),
 			'too_large'            => __( 'The data sent was too large for the chat service.', 'wp-rag-chatbot' ),
 			'invalid_request'      => __( 'The chat service did not accept the data sent.', 'wp-rag-chatbot' ),
+			'wprag_bad_request'    => __( 'The page could not be turned into data that can be sent. Check it for damaged characters.', 'wp-rag-chatbot' ),
+			'not_found'            => __( 'The chat service has no such record.', 'wp-rag-chatbot' ),
+			'quota_exceeded'       => __( 'This site has used up what its plan allows this month.', 'wp-rag-chatbot' ),
+			'too_many_chats'       => __( 'The chat service is busy. Try again shortly.', 'wp-rag-chatbot' ),
+			'internal_error'       => __( 'The chat service had an internal error. Try again later.', 'wp-rag-chatbot' ),
+			'locked'               => __( 'Another indexing run is at work. Waiting for it.', 'wp-rag-chatbot' ),
+			'render_failed'        => __( 'The page could not be rendered. A block, shortcode or plugin on it failed.', 'wp-rag-chatbot' ),
+			'missing_fields'       => __( 'The page lacks something the chat service needs, such as a title or content.', 'wp-rag-chatbot' ),
+			'url_not_allowed'      => __( 'The page\'s address is not one the chat service accepts for this site.', 'wp-rag-chatbot' ),
+			'rejected'             => __( 'The chat service refused the page.', 'wp-rag-chatbot' ),
+			'stuck_deletes'        => __( 'Some removed pages could not yet be removed from the chat service. This will be retried.', 'wp-rag-chatbot' ),
 			default                => __( 'The chat service reported a problem. Try again later.', 'wp-rag-chatbot' ),
 		};
 	}
@@ -178,7 +237,7 @@ final class Admin {
 			);
 		}
 
-		$code = is_wp_error( $result ) ? (string) $result->get_error_code() : 'wprag_bad_response';
+		$code = self::known_code( is_wp_error( $result ) ? (string) $result->get_error_code() : 'wprag_bad_response' );
 
 		wp_send_json(
 			array(
@@ -186,6 +245,355 @@ final class Admin {
 				'code'    => $code,
 				'message' => self::message_for( $code ),
 			)
+		);
+	}
+
+	/**
+	 * Queues every page, as the "Index my site" button asks.
+	 *
+	 * @return array{queued: int}|\WP_Error
+	 */
+	public static function index_start(): array|\WP_Error {
+		if ( ! Options::is_configured() ) {
+			return new \WP_Error( 'wprag_not_configured', self::message_for( 'wprag_not_configured' ) );
+		}
+
+		return array( 'queued' => Indexer::start_full_run() );
+	}
+
+	/**
+	 * Sends one batch.
+	 *
+	 * @return array Indexer::run_batch()'s result, with the error's text, the queue's counts and whether
+	 *               a full run is open.
+	 */
+	public static function index_tick(): array {
+		$result = Indexer::run_batch();
+		if ( null !== $result['error'] ) {
+			$result['error'] = self::known_code( $result['error'] );
+		}
+
+		$result['message']  = null === $result['error'] ? '' : self::message_for( $result['error'] );
+		$result['counts']   = Queue::counts();
+		$result['run_open'] = self::run_open();
+
+		return $result;
+	}
+
+	/**
+	 * Gathers what the status panel shows. The backend's titles and reasons are untrusted: the script
+	 * inserts them as text only.
+	 */
+	public static function index_status(): array {
+		$backend = self::backend_status();
+		$errors  = array();
+		$status  = array(
+			'configured'      => Options::is_configured(),
+			'counts'          => Queue::counts(),
+			'run_open'        => self::run_open(),
+			'backend_message' => '',
+			'last_error'      => null,
+		);
+
+		if ( is_wp_error( $backend ) ) {
+			$code                      = self::known_code( (string) $backend->get_error_code() );
+			$status['backend']         = array( 'error' => $code );
+			$status['backend_message'] = self::message_for( $code );
+		} else {
+			$errors            = $backend['errors'];
+			$status['backend'] = array_diff_key( $backend, array( 'errors' => null ) );
+		}
+
+		$error = get_option( Indexer::ERROR_OPTION );
+		if ( is_string( $error ) && '' !== $error ) {
+			$code                 = self::known_code( $error );
+			$status['last_error'] = array(
+				'code'    => $code,
+				'message' => self::message_for( $code ),
+			);
+		}
+
+		$status['failures'] = self::failures( $errors );
+
+		return $status;
+	}
+
+	/**
+	 * Queues failed pages again: those the queue gave up on and those the backend could not index.
+	 *
+	 * @param int|null $post_id One post, or null for all.
+	 * @return array{retried: int, counts: array}
+	 */
+	public static function index_retry( ?int $post_id = null ): array {
+		if ( null !== $post_id ) {
+			$retried = Queue::retry_failed( $post_id );
+			if ( 0 === $retried && Queue::has( $post_id ) ) {
+				Post_Watcher::sync( $post_id );
+				$retried = 1;
+			}
+		} else {
+			$local   = array_map( 'intval', array_column( Queue::failed(), 'post_id' ) );
+			$retried = Queue::retry_failed();
+			$backend = self::backend_status();
+			foreach ( is_wp_error( $backend ) ? array() : $backend['errors'] as $error ) {
+				$id = $error['post_id'];
+				if ( $id && ! in_array( $id, $local, true ) && Queue::has( $id ) ) {
+					Post_Watcher::sync( $id );
+					++$retried;
+				}
+			}
+		}
+
+		return array(
+			'retried' => $retried,
+			'counts'  => Queue::counts(),
+		);
+	}
+
+	/**
+	 * Answers "Index my site".
+	 */
+	public static function ajax_index_start(): void {
+		self::check_ajax();
+
+		$result = self::index_start();
+		if ( is_wp_error( $result ) ) {
+			wp_send_json_error(
+				array(
+					'code'    => $result->get_error_code(),
+					'message' => $result->get_error_message(),
+				)
+			);
+		}
+
+		wp_send_json_success( $result );
+	}
+
+	/**
+	 * Sends one batch for the settings page.
+	 */
+	public static function ajax_index_tick(): void {
+		self::check_ajax();
+
+		wp_send_json_success( self::index_tick() );
+	}
+
+	/**
+	 * Answers the status panel.
+	 */
+	public static function ajax_index_status(): void {
+		self::check_ajax();
+
+		wp_send_json_success( self::index_status() );
+	}
+
+	/**
+	 * Answers the "Retry" and "Retry all" buttons.
+	 */
+	public static function ajax_index_retry(): void {
+		self::check_ajax();
+
+		// check_ajax() has checked the nonce.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$post_id = isset( $_POST['post_id'] ) ? absint( wp_unslash( $_POST['post_id'] ) ) : null;
+
+		// A post_id that is not one must not mean all of them.
+		wp_send_json_success(
+			0 === $post_id ? array(
+				'retried' => 0,
+				'counts'  => Queue::counts(),
+			) : self::index_retry( $post_id )
+		);
+	}
+
+	/**
+	 * Forgets the last index error.
+	 */
+	public static function ajax_index_dismiss(): void {
+		self::check_ajax();
+
+		delete_option( Indexer::ERROR_OPTION );
+
+		wp_send_json_success();
+	}
+
+	/**
+	 * Dies unless the request carries the page's nonce and comes from an administrator.
+	 */
+	private static function check_ajax(): void {
+		check_ajax_referer( self::AJAX_NONCE );
+		if ( ! current_user_can( self::CAPABILITY ) ) {
+			wp_send_json_error(
+				array(
+					'code'    => 'forbidden',
+					'message' => __( 'You are not allowed to manage the index.', 'wp-rag-chatbot' ),
+				),
+				403
+			);
+		}
+	}
+
+	/**
+	 * Returns the code if it is one of the plugin's or a known one of the backend's.
+	 *
+	 * @param string $code The code.
+	 */
+	private static function known_code( string $code ): string {
+		return in_array( $code, self::CODES, true ) ? $code : self::GENERIC_CODE;
+	}
+
+	/**
+	 * The site's locale in the at most 10 characters the backend takes. A variant that does not fit is
+	 * left out whole: de_DE_formal becomes de_DE.
+	 */
+	private static function language(): string {
+		$locale = '';
+		foreach ( explode( '_', get_locale() ) as $part ) {
+			$longer = '' === $locale ? $part : $locale . '_' . $part;
+			if ( strlen( $longer ) > 10 ) {
+				break;
+			}
+			$locale = $longer;
+		}
+
+		return $locale;
+	}
+
+	/**
+	 * Whether a full run has not ended yet.
+	 */
+	private static function run_open(): bool {
+		return false !== get_option( Indexer::RUN_OPTION );
+	}
+
+	/**
+	 * Asks the backend how far indexing is, and keeps only what is shown.
+	 *
+	 * @return array|\WP_Error The counts indexed, waiting and failed, last_sync as the site shows times, and
+	 *                         errors, each with post_id (0 if not a post's), title and error.
+	 */
+	private static function backend_status(): array|\WP_Error {
+		$client = Client::from_options();
+		$result = is_wp_error( $client ) ? $client : $client->status();
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+		if ( ! isset( $result['indexed'], $result['waiting'], $result['failed'] ) ) {
+			return new \WP_Error( 'wprag_bad_response' );
+		}
+
+		$time   = is_string( $result['last_sync'] ?? null ) ? strtotime( $result['last_sync'] ) : false;
+		$errors = array();
+		foreach ( array_slice( array_filter( (array) ( $result['errors'] ?? array() ), 'is_array' ), 0, 50 ) as $error ) {
+			$id       = self::clean_text( $error['id'] ?? '' );
+			$errors[] = array(
+				'post_id' => ctype_digit( $id ) && get_post( (int) $id ) ? (int) $id : 0,
+				'title'   => self::clean_text( $error['title'] ?? '' ),
+				'error'   => self::clean_text( $error['error'] ?? '' ),
+			);
+		}
+
+		return array(
+			'indexed'   => (int) $result['indexed'],
+			'waiting'   => (int) $result['waiting'],
+			'failed'    => (int) $result['failed'],
+			'last_sync' => false === $time ? '' : (string) wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $time ),
+			'errors'    => $errors,
+		);
+	}
+
+	/**
+	 * Cuts a value from the backend to a length, with the key taken out in case it was echoed.
+	 *
+	 * @param mixed $value The value.
+	 */
+	private static function clean_text( mixed $value ): string {
+		$text = is_scalar( $value ) ? (string) $value : '';
+		$key  = Options::api_key();
+		if ( '' !== $key ) {
+			$text = str_replace( $key, '...', $text );
+		}
+
+		return mb_substr( wp_check_invalid_utf8( $text, true ), 0, self::MAX_TEXT, 'UTF-8' );
+	}
+
+	/**
+	 * Lists the failures of both sides, one row per post.
+	 *
+	 * @param array $errors The backend's errors, as backend_status() returns them.
+	 * @return array[] Each with post_id, title, link, reason and retry.
+	 */
+	private static function failures( array $errors ): array {
+		$rows = array();
+
+		foreach ( Queue::failed() as $row ) {
+			$code   = (string) $row->last_error;
+			$reason = $code;
+			if ( in_array( $code, self::CODES, true ) ) {
+				$reason = self::message_for( $code );
+			} elseif ( ! preg_match( '/\A[a-z0-9_]{1,40}\z/', $code ) ) {
+				// Only something shaped like a code is shown as it is.
+				$reason = self::message_for( self::GENERIC_CODE );
+			}
+
+			$rows[ (int) $row->post_id ] = self::failure( (int) $row->post_id, '', $reason, true );
+		}
+
+		foreach ( $errors as $error ) {
+			$id  = $error['post_id'];
+			$key = $id ? $id : 'other-' . count( $rows );
+			// The queue's own reason is the newer one.
+			$rows[ $key ] ??= self::failure( $id, $error['title'], $error['error'], $id && Queue::has( $id ) );
+		}
+
+		return array_values( $rows );
+	}
+
+	/**
+	 * Makes a row of the failures table.
+	 *
+	 * @param int    $post_id The post, or 0.
+	 * @param string $title   Used when there is no post.
+	 * @param string $reason  Why it failed.
+	 * @param bool   $retry   Whether it can be queued again.
+	 */
+	private static function failure( int $post_id, string $title, string $reason, bool $retry ): array {
+		$post = $post_id ? get_post( $post_id ) : null;
+		if ( $post ) {
+			// Sent as data, so without the entities the title may be stored with.
+			$title = html_entity_decode( wp_strip_all_tags( $post->post_title ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		}
+
+		return array(
+			'post_id' => $post_id,
+			'title'   => '' === $title ? __( '(no title)', 'wp-rag-chatbot' ) : $title,
+			'link'    => $post && current_user_can( 'edit_post', $post_id ) ? (string) get_edit_post_link( $post_id, 'raw' ) : '',
+			'reason'  => $reason,
+			'retry'   => $retry,
+		);
+	}
+
+	/**
+	 * The texts the script needs for the index controls.
+	 */
+	private static function index_texts(): array {
+		return array(
+			'confirmRestart' => __( 'Indexing is already running. Start again from the beginning?', 'wp-rag-chatbot' ),
+			'starting'       => __( 'Queuing your pages...', 'wp-rag-chatbot' ),
+			/* translators: %s: a number of pages. */
+			'queued'         => __( 'Pages queued: %s', 'wp-rag-chatbot' ),
+			/* translators: 1: pages sent, 2: pages in all. */
+			'progress'       => __( 'Sent %1$s of %2$s', 'wp-rag-chatbot' ),
+			/* translators: 1: pages waiting to be sent, 2: pages that failed. */
+			'local'          => __( 'On this site: %1$s waiting to be sent, %2$s failed.', 'wp-rag-chatbot' ),
+			/* translators: 1: pages indexed, 2: pages waiting, 3: pages that failed. */
+			'backend'        => __( 'At the chat service: %1$s indexed, %2$s waiting, %3$s failed.', 'wp-rag-chatbot' ),
+			/* translators: %s: a date and time. */
+			'lastSync'       => __( 'Last sync: %s', 'wp-rag-chatbot' ),
+			'never'          => __( 'never', 'wp-rag-chatbot' ),
+			'retry'          => __( 'Retry', 'wp-rag-chatbot' ),
+			'stopped'        => __( 'Stopped after 10 errors in a row. Reload the page to try again.', 'wp-rag-chatbot' ),
+			'requestFailed'  => __( 'The request failed. Reload the page and try again.', 'wp-rag-chatbot' ),
 		);
 	}
 
@@ -226,12 +634,9 @@ final class Admin {
 	private static function save_key(): bool {
 		// Called only by save(), after its nonce check.
 		// phpcs:disable WordPress.Security.NonceVerification.Missing
-		if ( 'constant' === Options::key_source() ) {
-			return true;
-		}
-
+		// With the constant a typed key counts for nothing, but a stored one can still be removed.
 		$key = isset( $_POST['wprag_api_key'] ) ? trim( sanitize_text_field( wp_unslash( $_POST['wprag_api_key'] ) ) ) : '';
-		if ( '' !== $key ) {
+		if ( '' !== $key && 'constant' !== Options::key_source() ) {
 			return Options::set_api_key( $key );
 		}
 
@@ -257,12 +662,11 @@ final class Admin {
 		$result = is_wp_error( $client ) ? $client : $client->put_settings(
 			array(
 				'dont_know_text' => Options::get( 'dont_know_text' ),
-				// The backend takes at most 10 characters; some locales, like de_DE_formal, are longer.
-				'language'       => substr( get_locale(), 0, 10 ),
+				'language'       => self::language(),
 			)
 		);
 
-		return is_wp_error( $result ) ? (string) $result->get_error_code() : null;
+		return is_wp_error( $result ) ? self::known_code( (string) $result->get_error_code() ) : null;
 	}
 
 	/**
@@ -327,7 +731,7 @@ final class Admin {
 			self::help( __( 'Leave empty to keep the saved key. A key saved here is stored unencrypted in the options table of the database. To keep it out of the database, define WPRAG_API_KEY in wp-config.php.', 'wp-rag-chatbot' ) );
 		}
 
-		if ( 'option' === $source ) {
+		if ( Options::has_saved_key() ) {
 			echo '<label><input type="checkbox" name="wprag_remove_key" value="1"> ' . esc_html__( 'Remove saved key', 'wp-rag-chatbot' ) . '</label>';
 		}
 		echo '</td></tr>';
@@ -375,8 +779,7 @@ final class Admin {
 	 * @param array $settings The saved settings.
 	 */
 	private static function render_indexing( array $settings ): void {
-		$types = get_post_types( array( 'public' => true ), 'objects' );
-		unset( $types['attachment'] );
+		$types = array_map( 'get_post_type_object', Post_Watcher::public_types() );
 
 		self::open_section( __( 'Indexing', 'wp-rag-chatbot' ) );
 		echo '<tr><th scope="row">' . esc_html__( 'Content to index', 'wp-rag-chatbot' ) . '</th><td><fieldset>';
@@ -387,7 +790,37 @@ final class Admin {
 			echo '> ' . esc_html( $type->labels->name ) . '</label><br>';
 		}
 		echo '</fieldset></td></tr>';
+		self::render_index_controls();
 		self::close_section();
+	}
+
+	/**
+	 * The "Index my site" button and the status panel, which the script fills in.
+	 */
+	private static function render_index_controls(): void {
+		echo '<tr><th scope="row">' . esc_html__( 'Index', 'wp-rag-chatbot' ) . '</th><td id="wprag-index"';
+		echo ' data-configured="' . ( Options::is_configured() ? '1' : '0' ) . '">';
+		echo '<button type="button" class="button button-secondary" id="wprag-index-start"';
+		disabled( Options::is_configured(), false );
+		echo '>' . esc_html__( 'Index my site', 'wp-rag-chatbot' ) . '</button>';
+		self::help( __( 'Uses the saved settings. Indexing continues in the background if you close this page.', 'wp-rag-chatbot' ) );
+		if ( ! Options::is_configured() ) {
+			self::help( self::message_for( 'wprag_not_configured' ) );
+		}
+
+		echo '<p id="wprag-index-progress" role="status" aria-live="polite"></p>';
+		echo '<p id="wprag-index-message" class="wprag-error" role="alert"></p>';
+		echo '<div id="wprag-index-stuck" class="notice notice-warning inline" hidden><p>' . esc_html( self::message_for( 'stuck_deletes' ) ) . '</p></div>';
+		echo '<div id="wprag-index-last-error" class="notice notice-error inline" hidden><p></p>';
+		echo '<p><button type="button" class="button-link" id="wprag-index-dismiss">' . esc_html__( 'Dismiss', 'wp-rag-chatbot' ) . '</button></p></div>';
+		echo '<p id="wprag-index-local"></p><p id="wprag-index-backend"></p><p id="wprag-index-sync"></p>';
+
+		echo '<div id="wprag-index-failures" hidden><h3>' . esc_html__( 'Failed pages', 'wp-rag-chatbot' ) . '</h3>';
+		echo '<p><button type="button" class="button" id="wprag-index-retry-all">' . esc_html__( 'Retry all', 'wp-rag-chatbot' ) . '</button></p>';
+		echo '<table class="widefat striped"><thead><tr><th scope="col">' . esc_html__( 'Page', 'wp-rag-chatbot' ) . '</th>';
+		echo '<th scope="col">' . esc_html__( 'Reason', 'wp-rag-chatbot' ) . '</th>';
+		echo '<th scope="col"><span class="screen-reader-text">' . esc_html__( 'Action', 'wp-rag-chatbot' ) . '</span></th></tr></thead><tbody></tbody></table></div>';
+		echo '</td></tr>';
 	}
 
 	/**

@@ -5,3 +5,7 @@
 .wprag-settings .wprag-error {
 	color: #b32d2e;
 }
+
+.wprag-settings #wprag-index-failures table {
+	max-width: 60em;
+}

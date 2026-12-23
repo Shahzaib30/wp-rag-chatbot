@@ -105,7 +105,14 @@ final class Options {
 			return 'constant';
 		}
 
-		return '' !== (string) get_option( self::KEY_OPTION, '' ) ? 'option' : 'none';
+		return self::has_saved_key() ? 'option' : 'none';
+	}
+
+	/**
+	 * Tells whether a key is stored in the database, also while the constant is the one in use.
+	 */
+	public static function has_saved_key(): bool {
+		return '' !== (string) get_option( self::KEY_OPTION, '' );
 	}
 
 	/**
@@ -177,7 +184,7 @@ final class Options {
 			case 'position':
 				return in_array( $string, array( 'left', 'right' ), true ) ? $string : $fallback;
 			case 'post_types':
-				$public = array_diff( get_post_types( array( 'public' => true ) ), array( 'attachment' ) );
+				$public = Post_Watcher::public_types();
 				return array_values( array_unique( array_intersect( array_filter( is_array( $value ) ? $value : array(), 'is_string' ), $public ) ) );
 			case 'lead_after':
 				return self::sanitize_number( $value, 0, 50, $fallback );

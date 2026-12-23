@@ -205,6 +205,29 @@ class WPRAG_Client_Test extends WPRAG_TestCase {
 		$this->assert_error( $expected, $status, $this->client()->ingest( array( array( 'html' => 'secret page text' ) ) ) );
 	}
 
+	public function test_a_code_of_40_characters_is_kept() {
+		$code = str_repeat( 'a', 40 );
+		$this->respond( 422, $this->error_body( $code ) );
+
+		$this->assertSame( $code, $this->client()->ping()->get_error_code() );
+	}
+
+	public function data_too_long_codes() {
+		return array(
+			'41 characters'         => array( str_repeat( 'a', 41 ) ),
+			'a 64-character secret' => array( str_repeat( 'cd', 32 ) ),
+		);
+	}
+
+	/**
+	 * @dataProvider data_too_long_codes
+	 */
+	public function test_a_longer_string_is_never_taken_for_a_code( $code ) {
+		$this->respond( 422, $this->error_body( $code ) );
+
+		$this->assertSame( 'wprag_bad_response', $this->client()->ping()->get_error_code() );
+	}
+
 	public function data_bad_responses() {
 		$key = 'wprag_0123456789ab_' . str_repeat( 'cd', 32 );
 

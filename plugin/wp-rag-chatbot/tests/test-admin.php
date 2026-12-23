@@ -308,7 +308,53 @@ class WPRAG_Admin_Test extends WPRAG_TestCase {
 
 		$this->submit();
 
-		$this->assertSame( 'de_DE_form', json_decode( $this->requests[0]['args']['body'], true )['language'] );
+		$this->assertSame( 'de_DE', json_decode( $this->requests[0]['args']['body'], true )['language'] );
+	}
+
+	public function test_an_unknown_code_does_not_reach_the_address() {
+		Options::set_api_key( $this->key() );
+		$this->respond( 401, array( 'error' => array( 'code' => str_repeat( 'ab', 20 ) ) ) );
+
+		$target = $this->submit();
+
+		$this->assertSame( 'wprag_error', $this->query_of( $target )['wprag_push_error'] );
+		$this->assertStringNotContainsString( 'abababab', $target );
+	}
+
+	public function test_the_connection_test_passes_on_only_known_codes() {
+		$this->configure();
+		$this->respond( 401, array( 'error' => array( 'code' => str_repeat( 'ab', 20 ) ) ) );
+
+		$result = $this->call_ajax();
+
+		$this->assertSame( 'wprag_error', $result['code'] );
+		$this->assertSame( Admin::message_for( 'wprag_error' ), $result['message'] );
+	}
+
+	public function test_the_notice_arguments_are_removed_from_the_address_bar() {
+		Admin::register();
+
+		$args = wp_removable_query_args();
+
+		foreach ( array( 'wprag_saved', 'wprag_bad_key', 'wprag_bad_url', 'wprag_push_error' ) as $name ) {
+			$this->assertContains( $name, $args );
+		}
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_a_stored_key_can_be_removed_while_the_constant_is_in_use() {
+		Options::set_api_key( $this->key( 'beef' ) );
+		define( 'WPRAG_API_KEY', $this->key( 'c0de' ) );
+
+		$this->assertStringContainsString( 'name="wprag_remove_key"', $this->page() );
+
+		$this->submit( array(), array( 'wprag_remove_key' => '1' ) );
+
+		$this->assertFalse( get_option( 'wprag_api_key' ) );
+		$this->assertStringNotContainsString( 'name="wprag_remove_key"', $this->page() );
 	}
 
 	public function test_a_failed_update_of_the_backend_warns_and_keeps_the_save() {
@@ -465,7 +511,7 @@ class WPRAG_Admin_Test extends WPRAG_TestCase {
 	}
 
 	public function test_each_known_code_has_its_own_message() {
-		$codes    = array( 'invalid_key', 'wprag_unreachable', 'wprag_bad_response', 'wprag_not_configured', 'too_large', 'invalid_request', 'something_else' );
+		$codes    = array( 'invalid_key', 'wprag_unreachable', 'wprag_bad_response', 'wprag_not_configured', 'wprag_bad_request', 'too_large', 'invalid_request', 'not_found', 'quota_exceeded', 'too_many_chats', 'internal_error', 'locked', 'render_failed', 'missing_fields', 'url_not_allowed', 'rejected', 'stuck_deletes', 'something_else' );
 		$messages = array_map( array( Admin::class, 'message_for' ), $codes );
 
 		$this->assertSame( $messages, array_unique( $messages ) );

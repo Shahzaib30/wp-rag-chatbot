@@ -21,9 +21,17 @@ final class Indexer {
 
 	private const SCHEDULE = 'wprag_minute';
 
-	private const LOCK_OPTION  = 'wprag_index_lock';
-	private const RUN_OPTION   = 'wprag_full_run';
-	private const ERROR_OPTION = 'wprag_last_index_error';
+	/**
+	 * The option that exists while a full run is open.
+	 */
+	public const RUN_OPTION = 'wprag_full_run';
+
+	/**
+	 * The option holding the code of a full run's end that failed for good.
+	 */
+	public const ERROR_OPTION = 'wprag_last_index_error';
+
+	private const LOCK_OPTION = 'wprag_index_lock';
 
 	/**
 	 * After this many seconds without a sign of life a lock is taken over.
