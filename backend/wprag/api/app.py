@@ -123,7 +123,7 @@ async def _api_error(request: Request, error: ApiError):
 async def _validation_error(request: Request, error: RequestValidationError):
     # Where and why, never the value sent: it may be a secret.
     problems = "; ".join(
-        f"{'.'.join(str(part) for part in e['loc'])}: {e['msg']}" for e in error.errors()
+        ": ".join(filter(None, (".".join(map(str, e["loc"])), e["msg"]))) for e in error.errors()
     )
     return error_response("invalid_request", problems)
 

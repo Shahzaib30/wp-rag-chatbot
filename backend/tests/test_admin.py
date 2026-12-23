@@ -276,6 +276,11 @@ async def test_site_settings_limits(client, site_with_key, body):
     assert (saved.dont_know_text, saved.language) == (site.dont_know_text, site.language)
 
 
+async def test_error_about_the_whole_body_reads_well(client, site_with_key):
+    r = await client.put("/v1/site/settings", headers=auth(site_with_key[1]), json={})
+    assert r.json()["error"]["message"] == "Value error, send dont_know_text, language or both"
+
+
 async def test_site_settings_accepts_the_longest_text(client, site_with_key):
     _, key = site_with_key
     body = {"dont_know_text": "x" * 500}
