@@ -1,6 +1,6 @@
 # Project status
 
-Resumed 2026-12-23. No product code exists yet.
+The backend (plan 1 of 3) is implemented and awaits a final whole-branch review. Updated 2026-12-23.
 
 ## Done
 
@@ -8,11 +8,23 @@ Resumed 2026-12-23. No product code exists yet.
 - `.gitignore`, which keeps `.env` out of git.
 - Models chosen by the owner on 2026-12-23: `Qwen/Qwen3-Embedding-0.6B-Q` for embeddings (vector size 1024) and `Xenova/ms-marco-MiniLM-L-6-v2` reranking the top 20 candidates. The design is updated.
 - Checked: the DeepSeek key in `.env` works, `deepseek-flash` is available, and DeepSeek has no embeddings endpoint.
+- The backend, on the `backend` branch, under `backend/`: API, indexing worker, CLI, database migration, Docker image. How to run it is in `backend/README.md`.
 
-## Not finished
+## Verified (2026-12-23)
 
-- **Implementation plans.** The backend plan is written and awaits review. The plugin and demo plans are not written.
-- **Git.** Nothing has been committed. The repository has no commits.
+- `uv run ruff check .` and `ruff format --check .`: clean.
+- `uv run pytest`, against a real PostgreSQL: 675 passed, 3 slow tests deselected.
+- `uv run pytest -m slow`, with the real embedding and reranking models: 3 passed.
+- `docker build`: the image (800 MB) imports the app, worker and CLI. As its non-root user it cleaned a page, ran the migration and the CLI on a scratch database, started the API (ready, API docs off, health check healthy) and started the worker. A first start began downloading models into an empty volume; the download was not waited for.
+- DeepSeek: one real streamed request with `deepseek-flash`, thinking disabled, returned text and usage. The automated tests never call it.
+
+## Known gaps
+
+- Reranking quality outside English is unproven.
+- The rerank threshold is untuned until the answer-quality set in plan 3.
+- The prompts are not yet evaluated on DeepSeek.
+- One manual disconnect test against a real server is still owed.
+- Page text hidden through CSS classes or off-screen positioning is not detected.
 
 ## Benchmark results (2026-12-23)
 
@@ -33,5 +45,6 @@ The design's starting reranker, bge-reranker-v2-m3-int8, cannot meet the 1.5 sec
 
 ## Next steps
 
-1. Review the backend plan, `docs/superpowers/plans/2026-12-23-wp-rag-chatbot-backend.md`, then build it. It is plan 1 of 3.
-2. Write and build plan 2 (the WordPress plugin), then plan 3 (demo, browser tests, CI and production setup).
+1. Final review of the whole `backend` branch.
+2. Write and build plan 2 (the WordPress plugin).
+3. Write and build plan 3 (demo, browser tests, CI and production setup).

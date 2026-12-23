@@ -1,18 +1,24 @@
 """The application: its services, its error shape and its logs."""
 
+import asyncio
 import logging
+import os
 import traceback
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 
 from wprag.api import admin, chat, conversations, health, ingest, site
-from wprag.config import Settings
+from wprag.config import Settings, get_settings
 from wprag.db import dispose_engine
 from wprag.errors import ApiError, error_response
 from wprag.limits import ChatSlots
+from wprag.llm.provider import OpenAICompatibleModel
+from wprag.ml.embedder import FastEmbedEmbedder
+from wprag.ml.reranker import FastEmbedReranker
 from wprag.security.masking import MaskingFilter
 
 logger = logging.getLogger("wprag.api")
@@ -114,9 +120,17 @@ async def _lifespan(app: FastAPI):
     await dispose_engine()
 
 
-def create_app(settings: Settings, embedder=None, reranker=None, chat_model=None) -> FastAPI:
+def create_app(
+    settings: Settings, embedder=None, reranker=None, chat_model=None, *, api_docs: bool = True
+) -> FastAPI:
     _configure_logging()
-    app = FastAPI(title="wprag", lifespan=_lifespan)
+    app = FastAPI(
+        title="wprag",
+        lifespan=_lifespan,
+        docs_url="/docs" if api_docs else None,
+        redoc_url="/redoc" if api_docs else None,
+        openapi_url="/openapi.json" if api_docs else None,
+    )
     app.state.settings = settings
     app.state.embedder = embedder
     app.state.reranker = reranker
@@ -128,4 +142,42 @@ def create_app(settings: Settings, embedder=None, reranker=None, chat_model=None
     app.add_exception_handler(HTTPException, _http_error)
     for module in (health, site, admin, ingest, chat, conversations):
         app.include_router(module.router)
+    return app
+
+
+def build_app() -> FastAPI:
+    """The app as production runs it, from the environment:
+
+    uvicorn wprag.api.app:build_app --factory --workers 1 --no-access-log
+
+    The models are loaded at startup, so no request is accepted before they are ready.
+    """
+    # Chat slots are counted in memory, so a second process would double every limit.
+    if os.environ.get("WEB_CONCURRENCY", "1") != "1":
+        raise RuntimeError(
+            "The API must run as exactly one process: unset WEB_CONCURRENCY or set it to 1"
+        )
+    settings = get_settings()
+    client = httpx.AsyncClient()
+    chat_model = OpenAICompatibleModel(
+        settings.llm_base_url,
+        settings.deepseek_api_key,
+        settings.llm_model,
+        settings.llm_extra_body,
+        client=client,
+    )
+    app = create_app(settings, chat_model=chat_model, api_docs=False)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with client, _lifespan(app):
+            app.state.embedder = await asyncio.to_thread(
+                FastEmbedEmbedder, settings.embedding_model, settings.model_cache_dir
+            )
+            app.state.reranker = await asyncio.to_thread(
+                FastEmbedReranker, settings.rerank_model, settings.model_cache_dir
+            )
+            yield
+
+    app.router.lifespan_context = lifespan
     return app
