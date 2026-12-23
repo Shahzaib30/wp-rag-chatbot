@@ -3,6 +3,8 @@
 import re
 import unicodedata
 
+from wprag.security.invisible import drop_invisible
+
 # The patterns run on normalised text: single spaces, lower case. Every repeat is bounded,
 # so matching stays linear however long the input is.
 
@@ -80,8 +82,7 @@ _HANGING = re.compile(
 
 
 def _normalise(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text)
-    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    text = drop_invisible(unicodedata.normalize("NFKC", text))
     return " ".join(text.split()).lower()
 
 

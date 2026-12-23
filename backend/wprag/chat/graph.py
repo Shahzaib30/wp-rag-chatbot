@@ -48,6 +48,8 @@ _GREETINGS = {
 _CITATION = re.compile(r"\[(\d+)\]")
 # Inside its brackets, a citation as the model may write it: [1], [ 1 ], [1, 2] or [^1].
 _MARKER = re.compile(rf"{CITATION_CHARS}*")
+# A figure written with separators, such as [1,000], which cites nothing.
+_FIGURE = re.compile(r"\s*\d{1,3}(?:,\d{3})+\s*")
 _CUT_MARKER = re.compile(rf"\[{CITATION_CHARS}*\Z")
 
 # prompts.NO_ANSWER, which markdown may escape. It is never part of an answer.
@@ -144,7 +146,8 @@ class _AnswerFilter:
         inside = self._bracket[self._bracket.rindex("[") + 1 :]
         if char == "]":
             numbers = re.findall(r"\d+", inside)
-            if numbers and _MARKER.fullmatch(inside[:-1]):
+            marker = inside[:-1]
+            if numbers and _MARKER.fullmatch(marker) and not _FIGURE.fullmatch(marker):
                 before = self._bracket[: -len(inside) - 1]
                 valid = [n for n in map(int, numbers) if 1 <= n <= self._passages]
                 if not valid or "^" in inside:

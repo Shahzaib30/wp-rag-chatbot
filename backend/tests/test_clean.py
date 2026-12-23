@@ -151,6 +151,16 @@ def test_strips_invisible_characters_from_entities_and_headings():
     assert clean_html(html) == [Block(("Shipping",), "abcd")]
 
 
+def test_strips_characters_a_browser_does_not_draw():
+    html = "<h1>Ship\ufe0fping</h1><p>a\u034fb \u115f c\u3164d&#xE0101;e \u180b</p>"
+    assert clean_html(html) == [Block(("Shipping",), "ab cde")]
+
+
+def test_visible_combining_characters_are_kept():
+    text = "cafe\u0301 हिन्दी ไทย"
+    assert clean_html(f"<p>{text}</p>") == [Block((), text)]
+
+
 def test_lone_surrogate_does_not_crash():
     assert clean_html("<p>a" + chr(0xD800) + "b</p>") == [Block((), "ab")]
 

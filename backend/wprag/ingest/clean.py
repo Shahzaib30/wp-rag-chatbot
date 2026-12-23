@@ -17,10 +17,12 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 
 from selectolax.lexbor import LexborHTMLParser
+
+from wprag.security.invisible import drop_invisible
 
 _REMOVED = frozenset(
     "aside button datalist footer form header iframe nav noembed noframes noscript "
@@ -47,9 +49,15 @@ _CSS_TOKEN = re.compile(
     re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 _CSS_ZERO = re.compile(r"[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z%]+)?")
-_NON_ASCII = re.compile(r"[^\x00-\x7f]")
 _MAX_HEADING = 200  # characters; every block and chunk under a heading carries a copy of it
 _MAX_DEPTH = 512  # levels, counting <html>; what is nested deeper is dropped
+# The child's program. -I leaves the application out of its path, so it is given where that is, and
+# puts it last, where it can hide no other module.
+_CHILD = (
+    "import sys; sys.path.append(sys.argv[2]); "
+    "from wprag.ingest.clean import _child; _child(int(sys.argv[1]))"
+)
+_APPLICATION = str(Path(__file__).resolve().parents[2])
 _TIMEOUT = 20  # seconds for one page
 _CPU_SECONDS = 25  # ends a child left running because its parent was killed
 _MEMORY = 1024**3  # bytes of address space for one page
@@ -94,7 +102,7 @@ def _run_parser(page: bytes, max_output: int) -> bytes:
         stdin.write(page)
         stdin.seek(0)
         # -I, and no environment: the parser has no use for the application's secrets.
-        command = [sys.executable, "-I", __file__, str(_MEMORY)]
+        command = [sys.executable, "-I", "-c", _CHILD, str(_MEMORY), _APPLICATION]
         with subprocess.Popen(
             command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}
         ) as child:
@@ -210,12 +218,5 @@ def _simplify_css(match: re.Match) -> str:
 
 
 def _normalize(text: str) -> str:
-    """Drop invisible (format and private-use) characters and collapse whitespace."""
-    visible = _NON_ASCII.sub(
-        lambda m: "" if unicodedata.category(m[0]) in ("Cf", "Co") else m[0], text
-    )
-    return " ".join(visible.split())
-
-
-if __name__ == "__main__":
-    _child(int(sys.argv[1]))
+    """Drop invisible characters and collapse whitespace."""
+    return " ".join(drop_invisible(text).split())
