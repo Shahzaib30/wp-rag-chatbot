@@ -1,0 +1,73 @@
+import logging
+from uuid import uuid4
+
+import pytest
+
+from wprag.security.keys import generate_api_key
+from wprag.security.masking import MaskingFilter, mask_pii
+from wprag.security.passes import PassClaims, sign_pass
+
+
+@pytest.fixture
+def log():
+    logger = logging.getLogger("wprag.test")
+    mask = MaskingFilter()
+    logger.addFilter(mask)
+    yield logger
+    logger.removeFilter(mask)
+
+
+def test_mask_pii():
+    assert mask_pii("mail me at jo.doe+x@example.co.uk") == "mail me at [email]"
+    assert mask_pii("call +44 20 7946 0958 today") == "call [phone] today"
+    assert mask_pii("card 4111 1111 1111 1111") == "card [card]"
+    assert mask_pii("open 9-5, 3 to 5 days") == "open 9-5, 3 to 5 days"
+    assert mask_pii("order #48213 from 2026-12-01") == "order #48213 from 2026-12-01"
+
+
+@pytest.mark.parametrize(
+    ("text", "masked"),
+    [
+        ("(020) 7946-0958.", "[phone]."),
+        ("write 'o'brien@example.com' now", "write '[email]' now"),
+        ("tel:+442079460958", "tel:[phone]"),
+        ("電話09012345678です", "電話[phone]です"),
+        ("4111-1111-1111-1111", "[card]"),
+        ("4111111111111111 123", "[card] 123"),
+        ("12 4111 1111 1111 1111", "12 [card]"),
+        ("on 2026-12-01 ring 07946 095800", "on 2026-12-01 ring [phone]"),
+        ("at 2026-12-01 13:23:25", "at 2026-12-01 13:23:25"),
+        ("id 12345678", "id 12345678"),
+        ("ref 1234567890123456", "ref 1234567890123456"),
+    ],
+)
+def test_mask_pii_edges(text, masked):
+    assert mask_pii(text) == masked
+
+
+def test_logging_filter_masks_secrets(caplog, log):
+    full, _, _ = generate_api_key()
+    log.warning("key %s from a@b.com", full)
+    assert full not in caplog.text and "a@b.com" not in caplog.text and "[key]" in caplog.text
+
+
+def test_logging_filter_masks_passes(caplog, log):
+    claims = PassClaims("0123456789ab", uuid4(), uuid4(), uuid4(), 100, 160)
+    token = sign_pass(claims, b"k" * 32)
+    log.warning("pass %(token)s", {"token": token})
+    assert caplog.messages == ["pass [pass]"]
+
+
+def test_logging_filter_masks_tracebacks(caplog, log):
+    full, _, _ = generate_api_key()
+    try:
+        raise ValueError(f"bad key {full} from a@b.com")
+    except ValueError:
+        log.exception("failed")
+    assert "ValueError: bad key [key] from [email]" in caplog.text
+    assert full not in caplog.text and "a@b.com" not in caplog.text
+
+
+def test_logging_filter_survives_bad_arguments(caplog, log):
+    log.warning("count %d", "a@b.com")
+    assert caplog.messages == ["count %d ('[email]',)"]
