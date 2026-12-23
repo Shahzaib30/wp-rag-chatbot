@@ -157,6 +157,59 @@ async def other_site_with_key(make_site) -> tuple[Site, str]:
     return site, await issue_key(site.id)
 
 
+SHIPPING = (
+    "<h2>Shipping and delivery</h2><p>Orders to the EU arrive in 3-5 working days. "
+    "Delivery is free above 50 euros.</p>"
+)
+
+SHOP_PAGES = {
+    "shipping": ("Shipping and delivery", SHIPPING),
+    "returns": (
+        "Returns",
+        "<p>You can return unworn items within 30 days. Write the code RMA-7731 on the parcel.</p>",
+    ),
+    "sizing": ("Sizing", "<p>Our shirts run small, so choose one size up.</p>"),
+    "hours": ("Opening hours", "<p>The store is open Monday to Friday from 9 to 17.</p>"),
+    "contact": ("Contact", "<p>Email hello at shop dot test or visit us in Lahore.</p>"),
+    "payment": ("Payment", "<p>We accept cards and bank transfer. No cash on delivery.</p>"),
+}
+
+
+@pytest.fixture
+def index_pages(client, drain_jobs):
+    """Queues pages of {slug: (title, html)} under a site's origin and has the worker index them."""
+
+    async def _index_pages(site: Site, pages: dict[str, tuple[str, str]]) -> None:
+        documents = [
+            doc(slug, title=title, url=f"{site.allowed_origins[0]}/{slug}", html=html)
+            for slug, (title, html) in pages.items()
+        ]
+        r = await client.post(
+            "/v1/ingest", headers=auth(await issue_key(site.id)), json={"documents": documents}
+        )
+        assert r.status_code == 202 and not r.json()["rejected"]
+        await drain_jobs()
+
+    return _index_pages
+
+
+@pytest.fixture
+async def indexed_site(make_site, index_pages) -> Site:
+    site = await make_site(allowed_origins=["https://shop.test"])
+    await index_pages(site, SHOP_PAGES)
+    return site
+
+
+@pytest.fixture
+async def two_indexed_sites(make_site, index_pages) -> tuple[Site, Site]:
+    sites = []
+    for name in ("a", "b"):
+        site = await make_site(name=f"Site {name}", allowed_origins=[f"https://{name}.test"])
+        await index_pages(site, {"shipping": SHOP_PAGES["shipping"]})
+        sites.append(site)
+    return tuple(sites)
+
+
 @pytest.fixture
 def indexed_document(clean_db):
     """Inserts a document and its chunk directly, as the worker would leave them."""
