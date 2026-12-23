@@ -1,3 +1,4 @@
+import threading
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -9,6 +10,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from wprag import worker
 from wprag.db import _engine, system_session, tenant_session
+from wprag.ingest import worker as ingest_worker
+from wprag.ingest.clean import CleanError
 from wprag.ingest.worker import passage_text, run_one_job, ts_config
 from wprag.models import Chunk, Conversation, Document, IngestJob, Message, UsedPass
 from wprag.worker import purge_expired
@@ -223,6 +226,28 @@ async def test_failure_retries_then_marks_failed(
     assert status["errors"] == [{"id": "1", "title": "T1", "error": d.error}]
     # The embedder's error quoted the page, which belongs in neither the row nor the log.
     assert "secret words" not in caplog.text and "RuntimeError" in caplog.text
+
+
+async def test_page_that_cannot_be_cleaned_fails_off_the_event_loop(
+    client, site_with_key, drain_jobs, fake_embedder, monkeypatch
+):
+    site, key = site_with_key
+    threads = []
+
+    def refuse(html):
+        threads.append(threading.current_thread())
+        raise CleanError("timed out")
+
+    monkeypatch.setattr(ingest_worker, "clean_html", refuse)
+    await ingest(client, key, doc("1"))
+    for _ in range(3):
+        await set_jobs(site, run_after=func.now())
+        await drain_jobs()
+    [job], [d] = await jobs(site), await documents(site)
+    assert (job.status, job.attempts, d.status) == ("failed", 3, "failed")
+    assert d.error == job.error == "cleaning failed (CleanError)"
+    assert threading.main_thread() not in threads and len(threads) == 3
+    assert fake_embedder.calls == 0
 
 
 async def test_failed_reindex_keeps_old_chunks(

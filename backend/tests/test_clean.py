@@ -2,8 +2,9 @@ import time
 
 import pytest
 
+from wprag.ingest import clean
 from wprag.ingest.chunk import chunk_blocks
-from wprag.ingest.clean import Block, clean_html
+from wprag.ingest.clean import Block, CleanError, clean_html
 
 
 def test_removes_non_content():
@@ -195,10 +196,66 @@ def test_xml_declaration_is_parsed_as_a_page():
     assert clean_html("<?xml version='1.0'?><html><body><p>x</p></body></html>") == [Block((), "x")]
 
 
-def test_very_deep_nesting():
-    # Deeper than Python's recursion limit. html5lib is quadratic in depth, so not far past it.
-    html = "<div>" * 3000 + "deep" + "</div>" * 3000
-    assert clean_html(html) == [Block((), "deep")]
+def timed(html: str, limit: float = 5) -> list[Block] | None:
+    """The blocks, or None if the page was refused; either way within the limit."""
+    start = time.perf_counter()
+    try:
+        return clean_html(html)
+    except CleanError:
+        return None
+    finally:
+        assert time.perf_counter() - start < limit
+
+
+@pytest.mark.parametrize("character", ["<", "&"])
+def test_two_megabytes_of_markup_characters(character):
+    assert timed(character * 2_000_000) == [Block((), character * 2_000_000)]
+
+
+def test_twenty_thousand_nested_divs():
+    html = "<p>top</p>" + "<div>" * 20_000 + "deep" + "</div>" * 20_000
+    assert timed(html) == [Block((), "top")]
+
+
+def test_elements_deeper_than_the_limit_are_dropped():
+    # <html> and <body> are the first two of the 512 levels.
+    html = "<div>" * 510 + "kept<div>dropped<p>too</p></div>after" + "</div>" * 510
+    assert clean_html(html) == [Block((), "kept after")]
+
+
+# Inputs that made html5lib raise or warn.
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<li><body x=1>word <li><table><frameset></style>&#0;<tbody></h2><object></style></br>"
+        "<svg></form><style><iframe><html y=2></table><![CDATA[</b><image><table><html y=2>"
+        "<option>",
+        "<?xml<frameset><caption><td><template></table></b><!DOCTYPE html><![CDATA[\0<select>"
+        "</h2><em><strong><td>",
+    ],
+)
+def test_malformed_markup(html):
+    assert timed(html) is not None
+
+
+def test_formatting_tag_bomb_does_not_exhaust_memory():
+    # A browser reopens every unclosed <b> in each later paragraph: nine million nodes.
+    html = "<p>" + "".join(f"<b id={i}>" for i in range(3000)) + "</p>" + "<p>x</p>" * 3000
+    assert timed(html, limit=10) is None
+
+
+def test_page_over_the_time_limit_is_refused(monkeypatch):
+    monkeypatch.setattr(clean, "_TIMEOUT", 0.001)
+    with pytest.raises(CleanError) as raised:
+        clean_html("<p>private words</p>")
+    assert str(raised.value) == "timed out"
+
+
+def test_parser_process_that_cannot_run_is_reported_without_the_page(monkeypatch):
+    monkeypatch.setattr(clean.sys, "executable", "/does/not/exist")
+    with pytest.raises(CleanError) as raised:
+        clean_html("<p>private words</p>")
+    assert str(raised.value) == "parser process failed (FileNotFoundError)"
 
 
 def test_two_megabyte_page_is_fast():
@@ -206,5 +263,5 @@ def test_two_megabyte_page_is_fast():
     html = "<h2>Shipping</h2>" + paragraph * (2_000_000 // len(paragraph))
     start = time.perf_counter()
     chunks = chunk_blocks(clean_html(html))
-    assert time.perf_counter() - start < 30
+    assert time.perf_counter() - start < 10
     assert len(chunks) > 100

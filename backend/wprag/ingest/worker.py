@@ -1,5 +1,6 @@
 """Turns queued ingest jobs into indexed, embedded chunks, one job at a time."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -174,7 +175,8 @@ async def _upsert(job: IngestJob, embedder: Embedder) -> None:
     pieces = vectors = None
     if not unchanged:
         with _stage("cleaning"):
-            pieces = chunk_blocks(clean_html(page["html"]))
+            # In a thread: a long page takes seconds, and the event loop has other work.
+            pieces = await asyncio.to_thread(lambda: chunk_blocks(clean_html(page["html"])))
         with _stage("embedding"):
             vectors = await _embed(job, embedder, page["title"], pieces)
         if vectors is None:
