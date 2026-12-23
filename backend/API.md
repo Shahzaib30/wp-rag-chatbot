@@ -353,7 +353,7 @@ checks the origin.
 
 These need `Authorization: Bearer <WPRAG_OPERATOR_TOKEN>`. Site keys are refused. They are not for the
 plugin. Besides the errors listed, each can give 401 `invalid_key`, 422 `invalid_request` (also for a
-malformed id in the path) and 500 `internal_error`, and those with a site id 404 `not_found`.
+malformed site id in the path; a malformed conversation id gives 404 `not_found`) and 500 `internal_error`, and those with a site id 404 `not_found`.
 
 ### POST /v1/admin/sites
 

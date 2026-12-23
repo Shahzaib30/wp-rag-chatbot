@@ -1,6 +1,6 @@
 # Project status
 
-The backend (plan 1 of 3) is implemented and awaits a final whole-branch review. Updated 2026-12-23.
+The backend (plan 1 of 3) is implemented and reviewed on the `backend` branch; it is not merged or pushed. Updated 2026-12-23.
 
 ## Done
 
@@ -28,6 +28,8 @@ The backend (plan 1 of 3) is implemented and awaits a final whole-branch review.
 - Page text hidden through CSS classes or off-screen positioning is not detected.
 - A heading element that wraps all of a page's content loses that text.
 - Cold model download into an empty volume not yet verified end to end.
+- An email address directly preceded by more than 64 unbroken word characters (for example in text without spaces) is not masked.
+- The API exits at startup if PostgreSQL is unreachable, so production needs a restart policy or start order (plan 3).
 
 ## Benchmark results (2026-12-23)
 
@@ -48,6 +50,6 @@ The design's starting reranker, bge-reranker-v2-m3-int8, cannot meet the 1.5 sec
 
 ## Next steps
 
-1. Final review of the whole `backend` branch.
-2. Write and build plan 2 (the WordPress plugin).
+1. Decide how to integrate the `backend` branch (merge to `main`, or open a pull request).
+2. Write and build plan 2 (the WordPress plugin), against `backend/API.md`.
 3. Write and build plan 3 (demo, browser tests, CI and production setup).
