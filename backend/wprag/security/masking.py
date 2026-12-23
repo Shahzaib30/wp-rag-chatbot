@@ -14,6 +14,10 @@ _EMAIL = re.compile(r"(?<![\w.%+-])[\w.%+-][\w.%+'-]*@[\w-]+(?:\.[\w-]+)+")
 _DIGIT_RUN = re.compile(r"(?<![A-Za-z0-9_])\d(?:[ -]?\d){12,}(?![A-Za-z0-9_])")
 _PHONE = re.compile(r"(?<![A-Za-z0-9_])[+(]{0,2}\d(?:[ ()-]{0,3}\d)+(?![A-Za-z0-9_])")
 _ISO_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+# The canonical 8-4-4-4-12 form, which is how site and conversation ids are written.
+_UUID = re.compile(
+    r"(?<![A-Za-z0-9])([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})(?![A-Za-z0-9])"
+)
 
 
 def _passes_luhn(digits: str) -> bool:
@@ -51,12 +55,19 @@ def _mask_phone(match: re.Match[str]) -> str:
     return "[phone]" if digits >= 9 and (digits <= 15 or len(groups) > 1) else match[0]
 
 
-def mask_pii(text: str) -> str:
-    text = _EMAIL.sub("[email]", text)
+def _mask_numbers(text: str) -> str:
     text = _DIGIT_RUN.sub(_mask_cards, text)
     # Dates sit at the odd indices and are left alone, so "2026-12-01 13:23" is not a phone.
     pieces = _ISO_DATE.split(text)
     pieces[::2] = [_PHONE.sub(_mask_phone, piece) for piece in pieces[::2]]
+    return "".join(pieces)
+
+
+def mask_pii(text: str) -> str:
+    text = _EMAIL.sub("[email]", text)
+    # UUIDs sit at the odd indices and are left alone: their digit groups are not numbers.
+    pieces = _UUID.split(text)
+    pieces[::2] = [_mask_numbers(piece) for piece in pieces[::2]]
     return "".join(pieces)
 
 

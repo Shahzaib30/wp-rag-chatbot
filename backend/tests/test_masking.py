@@ -49,6 +49,26 @@ def test_mask_pii_edges(text, masked):
     assert mask_pii(text) == masked
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        # All-digit groups read as a phone number.
+        "site=419def82-2154-4354-a5f9-123456789012",
+        # All digits throughout, with stretches that pass Luhn like a card.
+        "DELETE /v1/admin/sites/00000000-4111-4111-8111-111111111111 204",
+        "site=12345678-1234-4234-8234-123456789012",
+        "ID 12345678-1234-4234-8234-ABCDEF123456",
+    ],
+)
+def test_mask_pii_leaves_uuids_alone(text):
+    assert mask_pii(text) == text
+
+
+def test_mask_pii_still_masks_around_a_uuid():
+    uuid = "12345678-1234-4234-8234-123456789012"
+    assert mask_pii(f"4111111111111111 {uuid} +44 20 7946 0958") == f"[card] {uuid} [phone]"
+
+
 def test_logging_filter_masks_secrets(caplog, log):
     full, _, _ = generate_api_key()
     log.warning("key %s from a@b.com", full)
