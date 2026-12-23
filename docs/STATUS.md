@@ -13,18 +13,21 @@ The backend (plan 1 of 3) is implemented and awaits a final whole-branch review.
 ## Verified (2026-12-23)
 
 - `uv run ruff check .` and `ruff format --check .`: clean.
-- `uv run pytest`, against a real PostgreSQL: 675 passed, 3 slow tests deselected.
+- `uv run pytest`, against a real PostgreSQL: 762 passed, 3 slow tests deselected.
 - `uv run pytest -m slow`, with the real embedding and reranking models: 3 passed.
 - `docker build`: the image (800 MB) imports the app, worker and CLI. As its non-root user it cleaned a page, ran the migration and the CLI on a scratch database, started the API (ready, API docs off, health check healthy) and started the worker. A first start began downloading models into an empty volume; the download was not waited for.
-- DeepSeek: one real streamed request with `deepseek-flash`, thinking disabled, returned text and usage. The automated tests never call it.
+- After the final review's fixes the image was rebuilt: it imports the app, worker and CLI, and cleans a page. The other image checks above were made before them.
+- With real uvicorn: a second API process is refused at startup, and a 62 KB path no longer delays other requests.
+- DeepSeek, with `deepseek-flash` and thinking disabled: the real answer prompt over two short passages gave a cited answer to a question they answer, and the no-answer signal to one they do not. Two questions only; the answer-quality set is part of plan 3. The automated tests never call it.
 
 ## Known gaps
 
 - Reranking quality outside English is unproven.
 - The rerank threshold is untuned until the answer-quality set in plan 3.
-- The prompts are not yet evaluated on DeepSeek.
 - One manual disconnect test against a real server is still owed.
 - Page text hidden through CSS classes or off-screen positioning is not detected.
+- A heading element that wraps all of a page's content loses that text.
+- Cold model download into an empty volume not yet verified end to end.
 
 ## Benchmark results (2026-12-23)
 

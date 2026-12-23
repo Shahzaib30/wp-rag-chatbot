@@ -1,13 +1,21 @@
 # wprag backend
 
 The API and indexing worker of the WordPress RAG chatbot. Python 3.11, PostgreSQL with pgvector.
+The HTTP API is described in [API.md](API.md).
 
 ## Run exactly one API process
 
 **One container, one uvicorn worker.** The limits on concurrent chats are counted in the
 process's memory, so every extra process or replica multiplies them. Keep `--workers 1`, do not
 scale the API service, and leave `WEB_CONCURRENCY` unset (the app refuses to start when it is set
-to anything but 1). The app cannot detect `--workers 2` or a second replica.
+to anything but 1).
+
+The API also holds a lock in PostgreSQL while it runs. A second worker or replica on the same database
+stops at startup with "Another API process is running on this database". So when upgrading, stop the
+old container before starting the new one. The lock belongs to one database connection: if that is
+lost, as when PostgreSQL restarts, the API runs on without it until its own next start. It must be a
+direct connection, not a pooler in transaction mode.
+
 Always pass `--workers 1`: without it uvicorn takes the worker count from `WEB_CONCURRENCY` and
 keeps restarting the workers that refuse, instead of exiting.
 
@@ -30,11 +38,11 @@ No test calls DeepSeek.
 | Variable | Needed by | Default | Meaning |
 |---|---|---|---|
 | `WPRAG_DATABASE_URL` | API, worker, CLI, migrations | required | `postgresql+asyncpg://wprag_app:...` |
-| `WPRAG_OWNER_DATABASE_URL` | all | required | Owner connection, used only by migrations |
+| `WPRAG_OWNER_DATABASE_URL` | migrations | none | Owner connection. Migrations refuse to run without it |
 | `WPRAG_APP_DB_PASSWORD` | migrations | none | Password given to `wprag_app` when the migration creates it |
 | `WPRAG_MASTER_KEY` | all | required | Fernet key that encrypts the sites' secrets |
-| `WPRAG_OPERATOR_TOKEN` | all | required | Bearer token of the operator API |
-| `DEEPSEEK_API_KEY` | API | empty | Key for the answer model |
+| `WPRAG_OPERATOR_TOKEN` | API | none | Bearer token of the operator API, at least 32 characters |
+| `DEEPSEEK_API_KEY` | API | none | Key for the answer model |
 | `WPRAG_LLM_BASE_URL` | API | `https://api.deepseek.com` | Any OpenAI-compatible service |
 | `WPRAG_LLM_MODEL` | API | `deepseek-flash` | |
 | `WPRAG_LLM_EXTRA_BODY` | API | `{"thinking": {"type": "disabled"}}` | JSON added to each model request |
@@ -47,14 +55,18 @@ No test calls DeepSeek.
 | `WPRAG_MAX_MESSAGE_CHARS` | API | `1000` | |
 | `WPRAG_MAX_INGEST_BYTES` | API | `5000000` | |
 
-"All" includes the API, worker, CLI and migrations: each loads the same settings, so each needs
-every required variable.
+"All" is the API, worker, CLI and migrations. The API refuses to start without a usable
+`DEEPSEEK_API_KEY`, `WPRAG_MASTER_KEY` and `WPRAG_OPERATOR_TOKEN`.
 
-A Fernet key: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+**Do not give the API or the worker `WPRAG_OWNER_DATABASE_URL`.** The owner is not bound by row-level
+security, so whoever gets hold of that URL can read every site.
 
-**Tracing must stay off.** LangGraph can send every run, chat text included, to LangSmith. The
-image sets `LANGSMITH_TRACING=false` and `LANGCHAIN_TRACING_V2=false`. Do not override them, and set
-both when running outside the image.
+An operator token: `python -c "import secrets; print(secrets.token_urlsafe(32))"`. A Fernet key:
+`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+
+**Tracing stays off.** LangGraph can send every run, chat text included, to LangSmith. The code turns
+that off for each chat whatever the environment says, and the image also sets
+`LANGSMITH_TRACING=false` and `LANGCHAIN_TRACING_V2=false`.
 
 ## Commands
 
@@ -62,12 +74,13 @@ both when running outside the image.
 docker build -t wprag-backend .
 ```
 
-Put the variables in an env file that stays out of git.
+Put the variables in env files that stay out of git: `backend.env` for the API, worker and CLI, and
+`migrations.env` with `WPRAG_OWNER_DATABASE_URL` and `WPRAG_APP_DB_PASSWORD` for the migrations alone.
 
 **Migrations**, before the first start and after each upgrade:
 
 ```bash
-docker run --rm --env-file backend.env wprag-backend alembic upgrade head
+docker run --rm --env-file backend.env --env-file migrations.env wprag-backend alembic upgrade head
 ```
 
 `WPRAG_OWNER_DATABASE_URL` must name a superuser or a role with `BYPASSRLS`: it owns the tables and
@@ -103,12 +116,15 @@ model for every page being cleaned (one per worker).
 
 ```bash
 docker run --rm --env-file backend.env wprag-backend python -m wprag.cli create-site --name "Shop" --origin https://shop.example
+docker run --rm --env-file backend.env wprag-backend python -m wprag.cli list-sites
+docker run --rm --env-file backend.env wprag-backend python -m wprag.cli update-site <site_id> --origin https://shop.example --monthly-message-cap 10000
 docker run --rm --env-file backend.env wprag-backend python -m wprag.cli issue-key <site_id>
 docker run --rm --env-file backend.env wprag-backend python -m wprag.cli revoke-key <site_id> <kid>
 docker run --rm --env-file backend.env wprag-backend python -m wprag.cli delete-site <site_id>
 ```
 
-A key is printed once, when it is issued.
+A key is printed once, when it is issued. `update-site --help` lists what can be changed; `--origin`
+replaces all the site's origins, so repeat it for each one.
 
 Containers need a route to PostgreSQL: put them on its Docker network and use its service name in
 the database URLs. The production setup is part of plan 3.

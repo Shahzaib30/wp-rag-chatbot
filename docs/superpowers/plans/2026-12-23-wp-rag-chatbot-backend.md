@@ -6,7 +6,9 @@
 
 **Architecture:** One Python package, `wprag`, run as two processes from one image: a FastAPI app and an indexing worker. PostgreSQL with pgvector holds everything, including the ingest queue, and row-level security enforces tenant isolation under a non-owner role. Embedding and reranking run in-process on CPU; answers come from an OpenAI-compatible model through a small provider interface.
 
-**Tech Stack:** Python 3.11, uv, FastAPI, SQLAlchemy 2 (async, asyncpg), Alembic, pgvector, LangGraph, fastembed, httpx, cryptography, BeautifulSoup + lxml, pytest + pytest-asyncio, ruff.
+**Tech Stack:** Python 3.11, uv, FastAPI, SQLAlchemy 2 (async, asyncpg), Alembic, pgvector, LangGraph, fastembed, httpx, cryptography, selectolax, pytest + pytest-asyncio, ruff.
+
+> Superseded during implementation: pages are parsed with selectolax, not BeautifulSoup + lxml, which Tasks 1 and 5 below still name.
 
 **Spec:** `docs/superpowers/specs/2026-12-17-wp-rag-chatbot-design.md`
 
@@ -32,6 +34,7 @@ Inputs the spec implies but does not spell out. Each has a test in the task name
 1. A page with no headings, one very long paragraph, or nothing left after cleaning. It must be split by size, and an empty page is indexed with zero chunks rather than failing. (Task 5, Task 6)
 2. The same post saved twice before the worker runs. The index must end up matching the last save, with no duplicate chunks. (Task 6)
 3. The visitor closes the tab mid-answer. The model call is cancelled, the concurrency slot is released, and the message does not count against the monthly cap. (Task 11)
+   > Superseded during implementation: the message counts at acceptance, also when the visitor leaves.
 4. The model cites `[7]` when six passages were given, or the no-answer signal and citation markers arrive split across stream chunks. (Task 10)
 5. The model provider fails or times out mid-stream. The visitor gets an `error` event, not a hung connection, and the slot is released. (Task 11)
 
@@ -75,6 +78,8 @@ backend/
 ~~~
 
 ## Shared Contract
+
+> Superseded during implementation: `backend/API.md` is the authoritative description of the HTTP API. This section is kept as the starting point it was.
 
 Fixed here because several tasks and plan 2 depend on it.
 
@@ -817,6 +822,7 @@ async def test_usage_is_summed_across_rewrite_and_answer(...): ...
   - `sse.encode(event: Event) -> bytes` and `sse.with_heartbeats(events: AsyncIterator[bytes], every: float = 15.0) -> AsyncIterator[bytes]`
   - `limits.ChatSlots`: `acquire(site_id, limit) -> bool` and `release(site_id)`, an in-process counter. The API therefore runs as a single process, which the models' memory use requires anyway.
   - `async limits.month_messages(session, site_id) -> int` and `async limits.record_usage(session, site_id, usage: Usage, answered: bool) -> None` (upsert into `usage_daily`)
+    > Superseded during implementation: `take_message` counts the message at acceptance, `refund_message` takes it back after `model_unavailable` or `internal_error`, and `record_usage(session, site_id, day, usage, answered)` adds only the tokens and the unanswered count.
   - Fixtures: `make_pass(site, key, **claim_overrides) -> str`, `read_events(response) -> list[tuple[str, dict]]`
 
 - [ ] **Step 1: Write the failing tests.**
@@ -880,6 +886,7 @@ async def test_model_failure_sends_error_event(...):          # FakeChatModel(Mo
 async def test_client_disconnect_cancels_the_model(...):
     # FakeChatModel with delay; close the response after the first token
     # afterwards: fake_model.cancelled is True, the slot is released, usage_daily.messages is unchanged
+    # Superseded during implementation: a message counts at acceptance, so after a disconnect it stays counted.
     ...
 
 async def test_heartbeat_sent_when_idle(): ...                # with_heartbeats(every=0.01) around a slow source yields b": hb\n\n"

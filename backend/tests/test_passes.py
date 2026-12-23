@@ -1,10 +1,14 @@
 import hmac
 import json
+import re
 from dataclasses import replace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from conftest import BACKEND
 
+from wprag.errors import STATUS
+from wprag.security.keys import derive_pass_key, parse_api_key
 from wprag.security.passes import (
     InvalidPass,
     PassClaims,
@@ -143,3 +147,29 @@ def test_read_kid(claims, key):
 )
 def test_read_kid_rejects_junk(junk):
     assert read_kid(junk) is None
+
+
+def test_worked_example_in_the_api_reference():
+    # The plugin is tested against this example, so the document must match the code.
+    blocks = re.findall(r"^```\n(.+)\n```$", (BACKEND / "API.md").read_text(), re.M)
+    [key] = [block for block in blocks if parse_api_key(block)]
+    [body] = [block for block in blocks if block.startswith("{")]
+    [token] = [block for block in blocks if block.startswith("eyJ")]
+    kid, secret = parse_api_key(key)
+    pass_key = derive_pass_key(secret)
+    assert pass_key.hex() in blocks
+    claims = json.loads(body)
+    assert verify_pass(token, pass_key, claims["iat"]) == PassClaims(
+        kid,
+        *(UUID(claims[name]) for name in ("jti", "vid", "cid")),
+        claims["iat"],
+        claims["exp"],
+    )
+    assert token.split(".")[0] == b64url(body.encode())
+
+
+def test_api_reference_lists_every_error_code():
+    text = (BACKEND / "API.md").read_text()
+    table = text.split("## Error codes")[1].split("\n## ")[0]
+    listed = dict(re.findall(r"^\| `(\w+)` \| (\d+)", table, re.M))
+    assert listed == {code: str(status) for code, status in STATUS.items()}
