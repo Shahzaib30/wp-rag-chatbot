@@ -22,6 +22,10 @@
 	const MAX_MESSAGE_CHARS = 1000;
 	const CSS_WAIT_MS = 1500;
 	const ANNOUNCE_EVERY_MS = 1000;
+	const WORDPRESS_WAIT_MS = 10000;
+	const CHAT_WAIT_MS = 20000;
+	// The backend sends a heartbeat after every 15 seconds of silence.
+	const SILENCE_MS = 45000;
 	const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 	const store = core.createStore( sessionStorageOrNull(), 'wprag_chat:' + config.restUrl );
@@ -32,6 +36,8 @@
 	// The elements, set when the panel is first built.
 	let ui = null;
 	let isOpen = false;
+	// Whether the stylesheet has arrived.
+	let isStyled = false;
 	// Kept in memory only.
 	let nonce = null;
 	let sessionRequest = null;
@@ -54,7 +60,7 @@
 	].forEach( ( [ name, value ] ) => host.style.setProperty( name, value, 'important' ) );
 	const shadow = host.attachShadow( { mode: 'open' } );
 	const launcher = buildLauncher();
-	shadow.append( launcher );
+	shadow.append( buildFirstStyles(), launcher );
 	document.body.append( host );
 
 	/* Building */
@@ -132,6 +138,48 @@
 		return element;
 	}
 
+	// The rules that cannot be set on an element, and that are needed before the stylesheet.
+	// The ring has two tones, as the page behind it can have any colour.
+	function buildFirstStyles() {
+		return el(
+			'style',
+			'',
+			'.launcher:focus-visible { outline: 3px solid #1c1e21 !important; outline-offset: 3px !important; box-shadow: 0 0 0 3px #ffffff !important; }' +
+			'@media print { :host { display: none !important; } }'
+		);
+	}
+
+	// What keeps the panel usable while the stylesheet is missing. Inline styles would
+	// win over the stylesheet, so they are taken away once it is there.
+	function applyEssentials( { panel, header, log, announcer, form, input } ) {
+		const essentials = [
+			[ panel, {
+				position: 'fixed',
+				bottom: '20px',
+				[ corner ]: '20px',
+				'flex-direction': 'column',
+				'box-sizing': 'border-box',
+				width: '380px',
+				'max-width': 'calc(100vw - 40px)',
+				height: '600px',
+				'max-height': 'calc(100vh - 40px)',
+				overflow: 'hidden',
+				border: '1px solid #7d848d',
+				background: '#ffffff',
+				color: '#1c1e21',
+				'color-scheme': 'light',
+				font: '16px/1.5 system-ui, sans-serif',
+			} ],
+			[ header, { display: 'flex', padding: '0 12px', 'align-items': 'center', 'justify-content': 'space-between' } ],
+			[ log, { position: 'relative', flex: '1', 'min-height': '0', 'overflow-y': 'auto', padding: '12px', 'overflow-wrap': 'anywhere' } ],
+			[ announcer, { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', 'clip-path': 'inset(50%)' } ],
+			[ form, { display: 'flex', padding: '12px', gap: '8px' } ],
+			[ input, { flex: '1', 'min-width': '0', font: 'inherit' } ],
+		];
+		essentials.forEach( ( [ element, styles ] ) => Object.entries( styles ).forEach( ( [ name, value ] ) => element.style.setProperty( name, value ) ) );
+		return () => essentials.forEach( ( [ element, styles ] ) => Object.keys( styles ).forEach( ( name ) => element.style.removeProperty( name ) ) );
+	}
+
 	function buildPanel() {
 		const title = fill( strings.heading, config.title );
 		const panel = el( 'div', 'panel' );
@@ -196,7 +244,7 @@
 		// The page sees these as keys pressed on a div, and would run its shortcuts while the visitor types.
 		[ 'keydown', 'keypress', 'keyup' ].forEach( ( type ) => panel.addEventListener( type, ( event ) => event.stopPropagation() ) );
 
-		return { panel, log, list, announcer, notice, input, send, stopButton };
+		return { panel, header, log, list, announcer, notice, form, input, send, stopButton };
 	}
 
 	function buildFooter() {
@@ -243,7 +291,8 @@
 		updateModal();
 		phone.addEventListener( 'change', updateModal );
 
-		// Shown once styled, or after a while without styles rather than never.
+		// Shown once styled, or after a while with the essentials only.
+		const removeEssentials = applyEssentials( ui );
 		const styles = el( 'link' );
 		let shown = false;
 		const showOnce = () => {
@@ -252,7 +301,20 @@
 				show();
 			}
 		};
-		styles.addEventListener( 'load', showOnce );
+		styles.addEventListener( 'load', () => {
+			// An error page can count as loaded. Only the real stylesheet sets this.
+			if ( '' !== window.getComputedStyle( ui.panel ).getPropertyValue( '--bg' ).trim() ) {
+				isStyled = true;
+				removeEssentials();
+				if ( shown ) {
+					// Late: the sizes were taken without it.
+					setPanelVisible( isOpen );
+					resizeInput();
+					scrollToEnd();
+				}
+			}
+			showOnce();
+		} );
 		styles.addEventListener( 'error', showOnce );
 		window.setTimeout( showOnce, CSS_WAIT_MS );
 		styles.rel = 'stylesheet';
@@ -260,8 +322,14 @@
 		shadow.append( styles, ui.panel );
 	}
 
+	function setPanelVisible( visible ) {
+		ui.panel.hidden = ! visible;
+		// Set only while visible, as an inline display would undo the hidden attribute.
+		ui.panel.style.display = visible && ! isStyled ? 'flex' : '';
+	}
+
 	function show() {
-		ui.panel.hidden = false;
+		setPanelVisible( true );
 		launcher.style.display = 'none';
 		launcher.setAttribute( 'aria-expanded', 'true' );
 		resizeInput();
@@ -272,7 +340,7 @@
 	// An answer in progress goes on, and is there when the chat is opened again.
 	function close() {
 		isOpen = false;
-		ui.panel.hidden = true;
+		setPanelVisible( false );
 		launcher.style.display = 'flex';
 		launcher.setAttribute( 'aria-expanded', 'false' );
 		launcher.focus();
@@ -574,7 +642,7 @@
 		store.save( state );
 
 		try {
-			const response = await openStream( question, run.controller.signal );
+			const response = await openStream( question, run.controller );
 			const answer = core.createAnswer();
 			await readStream( response, answer, run );
 			finish( run, answer.state.status, answer.state.errorCode );
@@ -688,23 +756,35 @@
 			}
 		};
 
+		let silence = null;
 		try {
 			if ( response.body && response.body.getReader ) {
 				const reader = response.body.getReader();
 				const decoder = new TextDecoder( 'utf-8' );
+				// Aborting makes the read below fail.
+				silence = core.createDeadline( SILENCE_MS, () => run.controller.abort() );
 				for ( ;; ) {
 					const { done, value } = await reader.read();
 					if ( done ) {
+						push( decoder.decode() );
 						break;
 					}
+					silence.extend();
 					push( decoder.decode( value, { stream: true } ) );
+					if ( 'streaming' !== answer.state.status ) {
+						// Nothing follows done or error, even if the connection stays open.
+						reader.cancel().catch( () => {} );
+						break;
+					}
 				}
-				push( decoder.decode() );
 			} else {
 				push( await response.text() );
 			}
 		} catch ( error ) {
-			// The connection broke. Unless the answer was complete, finish() makes it a failure.
+			// The connection broke or fell silent. finish() makes the answer a failure.
+		}
+		if ( silence ) {
+			silence.stop();
 		}
 		parser.end();
 		answer.finish();
@@ -713,23 +793,24 @@
 	/* Requests */
 
 	// Resolves with the response of an accepted message.
-	async function openStream( message, signal ) {
+	async function openStream( message, controller ) {
 		let renewed = false;
 		for ( ;; ) {
-			const { pass, chatUrl } = await requestPass( signal );
-			const response = await request( chatUrl, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify( { pass, message } ),
-				credentials: 'omit',
-				cache: 'no-store',
-				signal,
+			const { pass, chatUrl } = await requestPass( controller.signal );
+			const { response, body } = await withTimeout( CHAT_WAIT_MS, controller, async () => {
+				const received = await request( chatUrl, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify( { pass, message } ),
+					credentials: 'omit',
+					signal: controller.signal,
+				} );
+				return { response: received, body: 200 === received.status ? null : await readJson( received ) };
 			} );
 			if ( 200 === response.status ) {
 				return response;
 			}
 
-			const body = await readJson( response );
 			const code = body && body.error && body.error.code;
 			if ( ! renewed && [ 'invalid_pass', 'pass_used', 'forbidden' ].includes( code ) ) {
 				renewed = true;
@@ -748,17 +829,15 @@
 		for ( ;; ) {
 			await getSession();
 			const cid = UUID.test( state.cid ) ? state.cid : null;
-			const response = await request( config.restUrl + 'pass', {
+			const { ok, body } = await requestWordpress( config.restUrl + 'pass', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json', 'X-WPRAG-Nonce': nonce },
 				body: JSON.stringify( cid ? { cid } : {} ),
-				credentials: 'same-origin',
-				cache: 'no-store',
-				signal,
-			} );
-			const body = await readJson( response );
-			if ( response.ok && body && 'string' === typeof body.pass && core.isChatUrl( body.chat_url, window.location.protocol ) ) {
+			}, signal );
+			if ( ok && body && 'string' === typeof body.pass && core.isChatUrl( body.chat_url, window.location.protocol ) ) {
 				state.cid = body.cid;
+				// Now, as the visitor may leave before the answer ends.
+				store.save( state );
 				return { pass: body.pass, chatUrl: body.chat_url };
 			}
 			const code = body && body.code;
@@ -793,9 +872,8 @@
 		// Without pretty permalinks the REST URL already has a query. The time is for
 		// page caches that ignore the response's headers.
 		const url = config.restUrl + 'session' + ( config.restUrl.includes( '?' ) ? '&' : '?' ) + '_=' + Date.now();
-		const response = await request( url, { credentials: 'same-origin', cache: 'no-store' } );
-		const body = await readJson( response );
-		if ( ! response.ok || ! body || 'string' !== typeof body.nonce ) {
+		const { ok, body } = await requestWordpress( url, {} );
+		if ( ! ok || ! body || 'string' !== typeof body.nonce ) {
 			throw wordpressError( body );
 		}
 		nonce = body.nonce;
@@ -808,10 +886,45 @@
 		return new ChatError( 'generic' );
 	}
 
+	// Gets a whole JSON answer from WordPress, or fails in time.
+	function requestWordpress( url, options, signal ) {
+		const controller = new AbortController();
+		if ( signal ) {
+			signal.addEventListener( 'abort', () => controller.abort() );
+			if ( signal.aborted ) {
+				controller.abort();
+			}
+		}
+		return withTimeout( WORDPRESS_WAIT_MS, controller, async () => {
+			const response = await request( url, { ...options, credentials: 'same-origin', signal: controller.signal } );
+			return { ok: response.ok, body: await readJson( response ) };
+		} );
+	}
+
+	// Aborts work that takes too long, and reports it as unreachable.
+	async function withTimeout( ms, controller, work ) {
+		let expired = false;
+		const deadline = core.createDeadline( ms, () => {
+			expired = true;
+			controller.abort();
+		} );
+		try {
+			const result = await work();
+			if ( expired ) {
+				// It ended while a body was being read, which readJson() gives as null.
+				throw new ChatError( 'unreachable' );
+			}
+			return result;
+		} finally {
+			deadline.stop();
+		}
+	}
+
 	// A failed fetch says nothing about why. A refused origin looks the same as no connection.
+	// A redirect fails too: following one would hand the pass and the message to another address.
 	async function request( url, options ) {
 		try {
-			return await window.fetch( url, options );
+			return await window.fetch( url, { ...options, cache: 'no-store', redirect: 'error' } );
 		} catch ( error ) {
 			throw new ChatError( 'unreachable' );
 		}

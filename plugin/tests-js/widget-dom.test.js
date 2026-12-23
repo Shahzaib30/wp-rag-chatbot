@@ -69,6 +69,66 @@ test( 'nextAnnouncement: reads a replaced answer in full', () => {
 	assert.equal( core.nextAnnouncement( '', '', true ).add, '' );
 } );
 
+// A clock that moves only when told to.
+function fakeTimers() {
+	let now = 0;
+	let last = 0;
+	const pending = new Map();
+	return {
+		setTimeout( callback, ms ) {
+			pending.set( ++last, { callback, at: now + ms } );
+			return last;
+		},
+		clearTimeout: ( id ) => pending.delete( id ),
+		advance( ms ) {
+			now += ms;
+			[ ...pending ].filter( ( [ , { at } ] ) => at <= now ).forEach( ( [ id, { callback } ] ) => {
+				pending.delete( id );
+				callback();
+			} );
+		},
+		count: () => pending.size,
+	};
+}
+
+test( 'createDeadline: expires once, after the full time', () => {
+	const timers = fakeTimers();
+	let expired = 0;
+	core.createDeadline( 100, () => expired++, timers );
+	timers.advance( 99 );
+	assert.equal( expired, 0 );
+	timers.advance( 1 );
+	assert.equal( expired, 1 );
+	timers.advance( 1000 );
+	assert.equal( expired, 1 );
+} );
+
+test( 'createDeadline: extending starts the time again', () => {
+	const timers = fakeTimers();
+	let expired = 0;
+	const deadline = core.createDeadline( 100, () => expired++, timers );
+	for ( let i = 0; i < 5; i++ ) {
+		timers.advance( 90 );
+		deadline.extend();
+	}
+	assert.equal( timers.count(), 1 );
+	timers.advance( 99 );
+	assert.equal( expired, 0 );
+	timers.advance( 1 );
+	assert.equal( expired, 1 );
+} );
+
+test( 'createDeadline: never expires once stopped, and cannot be extended again', () => {
+	const timers = fakeTimers();
+	let expired = 0;
+	const deadline = core.createDeadline( 100, () => expired++, timers );
+	deadline.stop();
+	deadline.extend();
+	timers.advance( 1000 );
+	assert.equal( expired, 0 );
+	assert.equal( timers.count(), 0 );
+} );
+
 test( 'store: keeps the status of an answer that did not complete', () => {
 	let saved = null;
 	const store = core.createStore( { getItem: () => saved, setItem: ( key, value ) => ( saved = value ) }, 'k' );

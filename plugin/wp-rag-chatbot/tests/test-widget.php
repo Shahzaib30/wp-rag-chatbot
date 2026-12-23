@@ -95,6 +95,31 @@ class WPRAG_Widget_Test extends WPRAG_TestCase {
 		$this->assert_absent();
 	}
 
+	public function test_nothing_on_the_login_page() {
+		$script = $_SERVER['SCRIPT_NAME'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Put back as it was.
+
+		$_SERVER['SCRIPT_NAME'] = '/wp-login.php';
+		$is_login               = is_login();
+		Widget::enqueue();
+		$_SERVER['SCRIPT_NAME'] = $script;
+
+		$this->assertTrue( $is_login );
+		$this->assertFalse( wp_script_is( 'wprag-widget' ) );
+		$this->assertFalse( wp_script_is( 'wprag-widget-core' ) );
+	}
+
+	/**
+	 * In a process of its own, because the constant cannot be undone.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_nothing_in_rest_requests() {
+		define( 'REST_REQUEST', true ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- Core's constant.
+		$this->assertTrue( wp_is_serving_rest_request() );
+		$this->assert_absent();
+	}
+
 	public function test_nothing_when_the_filter_says_so() {
 		add_filter( 'wprag_show_widget', '__return_false' );
 		$this->assert_absent();

@@ -14,7 +14,9 @@
 	display: none !important;
 }
 
-.panel {
+/* The launcher is outside the panel, and its focus ring needs the colours too. */
+.panel,
+.launcher {
 	--bg: #ffffff;
 	--text: #1c1e21;
 	--muted: #5a6069;
@@ -22,7 +24,9 @@
 	--field-line: #7d848d;
 	--soft: #f1f3f5;
 	--error: #b3261e;
+}
 
+.panel {
 	position: fixed;
 	bottom: calc(20px + env(safe-area-inset-bottom, 0px));
 	display: flex;
@@ -143,6 +147,7 @@ a {
 
 .log {
 	position: relative;
+	isolation: isolate;
 	flex: 1;
 	min-height: 0;
 	overflow-y: auto;
@@ -209,15 +214,22 @@ code {
 	text-decoration: underline;
 }
 
-/* Makes the small number easy to tap without spreading the lines. */
+/* Makes the small number easier to tap without spreading the lines. */
 .cite::after {
 	content: "";
 	position: absolute;
 	inset-block-start: 50%;
-	left: 50%;
-	width: 44px;
+	inset-inline: 0;
 	height: 44px;
-	transform: translate(-50%, -50%);
+	transform: translateY(-50%);
+}
+
+/* Above every enlarged area, so that no citation takes a tap on one in the next line. */
+.cite::before {
+	content: "";
+	position: absolute;
+	z-index: 1;
+	inset: 0;
 }
 
 .extra:not(:empty) {
@@ -354,7 +366,8 @@ button:disabled {
 }
 
 @media (prefers-color-scheme: dark) {
-	.panel {
+	.panel,
+	.launcher {
 		--bg: #1b1d21;
 		--text: #eceef0;
 		--muted: #a9b0b8;
@@ -362,7 +375,9 @@ button:disabled {
 		--field-line: #8a919a;
 		--soft: #2c3036;
 		--error: #ffb4ab;
+	}
 
+	.panel {
 		color-scheme: dark;
 	}
 }
@@ -388,11 +403,5 @@ button:disabled {
 	* {
 		animation: none !important;
 		transition: none !important;
-	}
-}
-
-@media print {
-	:host {
-		display: none !important;
 	}
 }

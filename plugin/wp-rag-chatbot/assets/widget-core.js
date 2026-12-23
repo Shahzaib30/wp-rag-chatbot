@@ -372,6 +372,39 @@
 		return { announced: ready, add: ready.startsWith( announced ) ? ready.slice( announced.length ) : ready };
 	}
 
+	/**
+	 * Calls back when a time has passed, unless it is extended or stopped before.
+	 *
+	 * @param {number}   ms       The time in milliseconds.
+	 * @param {Function} onExpire Called at most once.
+	 * @param {Object}   timers   { setTimeout, clearTimeout }, for tests.
+	 * @return {Object} { extend(), stop() }, where extend starts the time again.
+	 */
+	function createDeadline( ms, onExpire, timers = globalThis ) {
+		let ended = false;
+		let timer = start();
+
+		function start() {
+			return timers.setTimeout( () => {
+				ended = true;
+				onExpire();
+			}, ms );
+		}
+
+		return {
+			extend() {
+				if ( ! ended ) {
+					timers.clearTimeout( timer );
+					timer = start();
+				}
+			},
+			stop() {
+				ended = true;
+				timers.clearTimeout( timer );
+			},
+		};
+	}
+
 	const UNFINISHED = [ 'streaming', 'stopped', 'error' ];
 
 	// The status is kept only when the answer did not complete.
@@ -444,6 +477,7 @@
 		cleanSources,
 		isChatUrl,
 		nextAnnouncement,
+		createDeadline,
 		createStore,
 	};
 
