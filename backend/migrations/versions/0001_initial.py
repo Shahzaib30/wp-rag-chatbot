@@ -134,6 +134,9 @@ TABLES = (
             REFERENCES conversations (site_id, id) ON DELETE CASCADE
     )
     """,
+    """
+    CREATE INDEX messages_conversation_idx ON messages (site_id, conversation_id, created_at)
+    """,
     f"""
     CREATE TABLE usage_daily (
         {SITE_ID},

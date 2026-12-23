@@ -471,13 +471,14 @@ async def test_expired_passes_purged(make_site):
     for site in (a, b):
         await add(
             site,
-            UsedPass(site_id=site.id, jti=uuid4(), expires_at=now - timedelta(seconds=5)),
-            UsedPass(site_id=site.id, jti=uuid4(), expires_at=now + timedelta(minutes=5)),
+            UsedPass(site_id=site.id, jti=uuid4(), expires_at=now - timedelta(minutes=6)),
+            # Kept for a while, as the clocks of the API and the database can differ.
+            UsedPass(site_id=site.id, jti=uuid4(), expires_at=now - timedelta(minutes=4)),
         )
     await purge_expired()
     for site in (a, b):
         [left] = await rows(site, UsedPass, UsedPass.jti)
-        assert left.expires_at > now
+        assert left.expires_at == now - timedelta(minutes=4)
 
 
 async def test_claimed_job_is_read_for_its_own_site_only(client, site_with_key, fake_embedder):

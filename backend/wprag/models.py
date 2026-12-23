@@ -4,7 +4,16 @@ from datetime import date, datetime
 from uuid import UUID
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, DateTime, FetchedValue, ForeignKey, LargeBinary, Text, func
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    FetchedValue,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    Text,
+    func,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -114,6 +123,9 @@ class Conversation(Base):
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = (
+        Index("messages_conversation_idx", "site_id", "conversation_id", "created_at"),
+    )
 
     id: Mapped[UUID] = server_default(primary_key=True)
     site_id: Mapped[UUID] = mapped_column(ForeignKey("sites.id"))

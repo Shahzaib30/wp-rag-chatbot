@@ -3,10 +3,9 @@
 import asyncio
 import json
 import logging
-import math
 import time
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Request, Response
@@ -16,11 +15,12 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from wprag.api.admin import Origin
+from wprag.api.body import read_limited
 from wprag.chat.graph import HISTORY_MESSAGES, ChatDeps, ChatResult, Event, run_chat
 from wprag.chat.sse import encode, with_heartbeats
 from wprag.db import system_session, tenant_session
 from wprag.errors import ApiError
-from wprag.limits import month_messages, record_usage
+from wprag.limits import month_messages, record_usage, refund_message, take_message
 from wprag.llm.provider import ModelError
 from wprag.models import ApiKey, Conversation, Message, Site, UsedPass
 from wprag.security.keys import decrypt
@@ -33,19 +33,6 @@ router = APIRouter(prefix="/v1")
 logger = logging.getLogger("wprag.api")
 
 _origin = TypeAdapter(Origin)
-
-
-async def _read_body(request: Request) -> bytes:
-    too_large = ApiError("too_large", f"The body may be at most {MAX_BODY_BYTES} bytes")
-    length = request.headers.get("content-length", "")
-    if length.isdecimal() and int(length) > MAX_BODY_BYTES:
-        raise too_large
-    body = bytearray()
-    async for piece in request.stream():
-        body += piece
-        if len(body) > MAX_BODY_BYTES:
-            raise too_large
-    return bytes(body)
 
 
 def _parse(body: bytes) -> tuple[str, str]:
@@ -77,10 +64,8 @@ async def _check_pass(token: str, master_key: str) -> tuple[Site, PassClaims]:
     if row is None:
         raise refused
     site, pass_key = row
-    # Rounded up, so a pass has expired before the worker may forget that it was used.
-    now = math.ceil(time.time())
     try:
-        return site, verify_pass(token, decrypt(pass_key, master_key), now)
+        return site, verify_pass(token, decrypt(pass_key, master_key), int(time.time()))
     except InvalidPass:
         raise refused from None
 
@@ -115,7 +100,12 @@ def _not_yours() -> ApiError:
     return ApiError("forbidden", "This conversation belongs to another visitor")
 
 
+def _cap_reached() -> ApiError:
+    return ApiError("quota_exceeded", "This site has used up its messages for this month")
+
+
 async def _check_conversation_and_cap(site: Site, claims: PassClaims) -> None:
+    """Refuses early what _store_question would refuse, before a slot is taken."""
     async with tenant_session(site.id) as s:
         owner = await s.scalar(
             select(Conversation.visitor_id).where(
@@ -125,14 +115,20 @@ async def _check_conversation_and_cap(site: Site, claims: PassClaims) -> None:
         if owner is not None and owner != claims.vid:
             raise _not_yours()
         if await month_messages(s, site.id) >= site.monthly_message_cap:
-            raise ApiError("quota_exceeded", "This site has used up its messages for this month")
+            raise _cap_reached()
 
 
 async def _store_question(
     site: Site, claims: PassClaims, question: str
-) -> tuple[Message, list[dict]]:
-    """Uses up the pass and stores the question. Returns it with the messages before it."""
+) -> tuple[Message, list[dict], date]:
+    """Uses up the pass, counts the message and stores it, or does none of these.
+
+    Returns the message, the ones before it, and the day it was counted for.
+    """
     async with tenant_session(site.id) as s:
+        counted_on = await take_message(s, site.id)
+        if counted_on is None:
+            raise _cap_reached()
         # Updates nothing if another visitor started the conversation since it was checked.
         conversation_id = await s.scalar(
             insert(Conversation)
@@ -170,10 +166,12 @@ async def _store_question(
             site_id=site.id, conversation_id=conversation_id, role="user", content=question
         )
         s.add(message)
-    return message, history
+    return message, history, counted_on
 
 
-async def _store_answer(site: Site, conversation_id: UUID, result: ChatResult) -> None:
+async def _store_answer(
+    site: Site, conversation_id: UUID, counted_on: date, result: ChatResult
+) -> None:
     async with tenant_session(site.id) as s:
         s.add(
             Message(
@@ -185,31 +183,52 @@ async def _store_answer(site: Site, conversation_id: UUID, result: ChatResult) -
                 answered=result.answered,
             )
         )
-        await record_usage(s, site.id, result.usage, result.answered)
+        await record_usage(s, site.id, counted_on, result.usage, result.answered)
+
+
+async def _refund(site: Site, counted_on: date) -> None:
+    # The visitor must hear of the first failure even if this one follows from it.
+    try:
+        async with tenant_session(site.id) as s:
+            await refund_message(s, site.id, counted_on)
+    except Exception as error:
+        logger.error("refund failed site=%s: %s", site.id, type(error).__name__)
 
 
 async def _answer(
-    site: Site, question: Message, history: list[dict], deps: ChatDeps, queue: asyncio.Queue
+    site: Site,
+    question: Message,
+    history: list[dict],
+    counted_on: date,
+    deps: ChatDeps,
+    queue: asyncio.Queue,
 ) -> None:
-    """Puts the encoded events of one answer on the queue, then None."""
+    """Puts the encoded events of one answer on the queue, then None.
+
+    A failure refunds the message. A visitor who leaves cancels this, and gets no refund.
+    """
 
     async def emit(event: Event) -> None:
         queue.put_nowait(encode(event))
 
     try:
         result = await run_chat(site, question.content, history, deps, emit)
-        await _store_answer(site, question.conversation_id, result)
+        await _store_answer(site, question.conversation_id, counted_on, result)
         await emit(Event("done", {}))
     except ModelError as error:
         logger.warning("model unavailable site=%s: %s", site.id, error)
+        await _refund(site, counted_on)
         text = "The assistant is unavailable right now"
         await emit(Event("error", {"code": "model_unavailable", "message": text}))
     except Exception as error:
         # The exception's message is left out: it can quote what a visitor typed.
         logger.error("chat failed site=%s: %s", site.id, type(error).__name__)
+        await _refund(site, counted_on)
         text = "Something went wrong"
         await emit(Event("error", {"code": "internal_error", "message": text}))
-    queue.put_nowait(None)
+    finally:
+        # Also when something inside was cancelled, or the visitor would get heartbeats for ever.
+        queue.put_nowait(None)
 
 
 async def _read(queue: asyncio.Queue) -> AsyncIterator[bytes]:
@@ -239,7 +258,7 @@ class _AnswerStream(StreamingResponse):
 @router.post("/chat")
 async def chat(request: Request):
     services = request.app.state
-    token, message = _parse(await _read_body(request))
+    token, message = _parse(await read_limited(request, MAX_BODY_BYTES))
     site, claims = await _check_pass(token, services.settings.master_key)
     request.state.site_id = site.id
     cors = {"Access-Control-Allow-Origin": _check_origin(request, site), "Vary": "Origin"}
@@ -250,7 +269,7 @@ async def chat(request: Request):
     if not services.chat_slots.acquire(site.id, site.max_concurrent_chats):
         raise ApiError("too_many_chats", "Too many chats are running; try again in a moment")
     try:
-        question, history = await _store_question(site, claims, text)
+        question, history, counted_on = await _store_question(site, claims, text)
     except BaseException:
         services.chat_slots.release(site.id)
         raise
@@ -259,7 +278,7 @@ async def chat(request: Request):
         encode(Event("meta", {"conversation_id": str(claims.cid), "message_id": str(question.id)}))
     )
     deps = ChatDeps(services.embedder, services.reranker, services.chat_model, services.settings)
-    answering = asyncio.create_task(_answer(site, question, history, deps, queue))
+    answering = asyncio.create_task(_answer(site, question, history, counted_on, deps, queue))
     # Unlike a finally block in the task, this also runs if it is cancelled before it starts.
     answering.add_done_callback(lambda _: services.chat_slots.release(site.id))
     headers = {**cors, "Cache-Control": "no-store", "X-Accel-Buffering": "no"}

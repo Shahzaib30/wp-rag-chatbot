@@ -18,6 +18,8 @@ from wprag.models import Conversation, IngestJob, Site, UsedPass
 IDLE_SECONDS = 2
 MAINTENANCE_SECONDS = 600
 FINISHED_JOBS_KEPT = timedelta(hours=24)
+# A pass forgotten too early could be used again: the clocks of the API and the database can differ.
+EXPIRED_PASSES_KEPT = timedelta(minutes=5)
 
 logger = logging.getLogger("wprag.worker")
 
@@ -40,7 +42,10 @@ async def purge_expired() -> None:
 async def _purge_site(site_id: UUID, retention_days: int) -> None:
     async with tenant_session(site_id) as s:
         await s.execute(
-            delete(UsedPass).where(UsedPass.site_id == site_id, UsedPass.expires_at < func.now())
+            delete(UsedPass).where(
+                UsedPass.site_id == site_id,
+                UsedPass.expires_at < func.now() - EXPIRED_PASSES_KEPT,
+            )
         )
         # Messages go with their conversation.
         await s.execute(

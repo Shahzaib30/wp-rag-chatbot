@@ -11,9 +11,9 @@ from sqlalchemy import Text, all_, delete, func, literal, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from wprag.api.admin import Origin, text_of
+from wprag.api.body import read_limited
 from wprag.auth import SiteContext, require_api_key
 from wprag.db import tenant_session
-from wprag.errors import ApiError
 from wprag.models import Document, IngestJob
 
 MAX_BATCH = 20
@@ -63,18 +63,9 @@ def _body_of(model: type[BaseModel]):
     """
 
     async def read(request: Request, caller: Caller):
-        limit = request.app.state.settings.max_ingest_bytes
-        too_large = ApiError("too_large", f"The body may be at most {limit} bytes")
-        length = request.headers.get("content-length", "")
-        if length.isdecimal() and int(length) > limit:
-            raise too_large
-        body = bytearray()
-        async for piece in request.stream():
-            body += piece
-            if len(body) > limit:
-                raise too_large
+        body = await read_limited(request, request.app.state.settings.max_ingest_bytes)
         try:
-            return model.model_validate_json(bytes(body))
+            return model.model_validate_json(body)
         except ValidationError as error:
             raise RequestValidationError(error.errors()) from None
 

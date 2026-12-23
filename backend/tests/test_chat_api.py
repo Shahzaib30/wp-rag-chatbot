@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from conftest import read_events
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from wprag.api import chat
 from wprag.api.admin import issue_key, revoke_key
@@ -50,6 +50,10 @@ async def stored_messages(site) -> list[Message]:
 
 async def conversation_of(site) -> list[tuple[str, str]]:
     return [(m.role, m.content) for m in await stored_messages(site)]
+
+
+async def messages_counted(site) -> int:
+    return sum(usage.messages for usage in await rows(site, UsageDaily))
 
 
 async def change_site(site, **values) -> None:
@@ -378,6 +382,56 @@ async def test_monthly_cap(post, new_pass, indexed_site):
     assert len(await rows(indexed_site, UsedPass)) == 1
 
 
+async def test_two_simultaneous_requests_for_the_last_message(post, new_pass, indexed_site):
+    await change_site(indexed_site, monthly_message_cap=2)
+    assert (await post(new_pass())).status_code == 200
+    responses = await asyncio.gather(post(new_pass()), post(new_pass()))
+    assert sorted(r.status_code for r in responses) == [200, 429]
+    [refused] = [r for r in responses if r.status_code == 429]
+    assert error_code(refused) == "quota_exceeded"
+    assert await messages_counted(indexed_site) == 2
+    assert len(await rows(indexed_site, UsedPass)) == 2
+
+
+async def test_refused_request_is_not_counted(post, new_pass, indexed_site):
+    p = new_pass()
+    await post(p)
+    assert (await post(p)).status_code == 409
+    assert await messages_counted(indexed_site) == 1
+
+
+async def test_failed_refund_still_ends_the_stream(
+    post, new_pass, fake_model, indexed_site, monkeypatch
+):
+    async def fail(*args):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(chat, "refund_message", fail)
+    fake_model.script = ModelError("boom")
+    ev = read_events(await post(new_pass()))
+    assert ev[-1][0] == "error" and ev[-1][1]["code"] == "model_unavailable"
+
+
+async def test_cancellation_inside_the_answer_ends_the_stream(
+    app, post, new_pass, indexed_site, monkeypatch
+):
+    async def cancelled(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(chat, "run_chat", cancelled)
+    r = await asyncio.wait_for(post(new_pass()), 5)
+    assert [n for n, _ in read_events(r)] == ["meta"]
+    assert slot_is_free(app, indexed_site)
+
+
+async def test_history_lookup_is_indexed(clean_db):
+    async with system_session() as s:
+        indexes = await s.scalars(
+            text("SELECT indexdef FROM pg_indexes WHERE tablename = 'messages'")
+        )
+        assert any("(site_id, conversation_id, created_at)" in index for index in indexes)
+
+
 async def test_concurrent_chat_limit(app, post, new_pass, fake_model, indexed_site):
     await change_site(indexed_site, max_concurrent_chats=1)
     fake_model.delay = 60
@@ -423,7 +477,7 @@ async def test_model_failure_sends_error_event(app, post, new_pass, fake_model, 
     assert ev[-1][1]["code"] == "model_unavailable" and "boom" not in str(ev)
     assert slot_is_free(app, indexed_site)
     assert await conversation_of(indexed_site) == [("user", QUESTION)]
-    assert await rows(indexed_site, UsageDaily) == []
+    assert await messages_counted(indexed_site) == 0
 
 
 async def test_unexpected_failure_sends_error_event(
@@ -436,7 +490,7 @@ async def test_unexpected_failure_sends_error_event(
     assert "xylophones" not in str(ev) + caplog.text and "RuntimeError" in caplog.text
     assert slot_is_free(app, indexed_site)
     assert await conversation_of(indexed_site) == [("user", QUESTION)]
-    assert await rows(indexed_site, UsageDaily) == []
+    assert await messages_counted(indexed_site) == 0
 
 
 async def test_client_disconnect_cancels_the_model(
@@ -450,7 +504,7 @@ async def test_client_disconnect_cancels_the_model(
     assert fake_model.cancelled
     assert slot_is_free(app, indexed_site)
     assert await conversation_of(indexed_site) == [("user", QUESTION)]
-    assert await rows(indexed_site, UsageDaily) == []
+    assert await messages_counted(indexed_site) == 1
 
 
 async def test_disconnect_before_the_stream_starts(
@@ -460,7 +514,7 @@ async def test_disconnect_before_the_stream_starts(
     # The disconnect is already waiting when the response first looks.
     await Visitor(app, new_pass()).leave()
     assert slot_is_free(app, indexed_site)
-    assert await rows(indexed_site, UsageDaily) == []
+    assert await messages_counted(indexed_site) == 1
 
 
 async def test_heartbeat_sent_when_idle():

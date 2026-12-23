@@ -334,7 +334,7 @@ async def run_chat(
     Emits token, replace and sources events. A ModelError is passed on to the caller.
     """
     # Events go straight to the caller rather than through LangGraph's stream writer, which would
-    # queue them: this way a slow or departed visitor holds up or ends the model call.
+    # queue them: this way each is passed on at once, and an emit that fails ends the model call.
     state = await _GRAPH.ainvoke(
         {"question": question}, context=_Context(site, history, deps, emit)
     )
