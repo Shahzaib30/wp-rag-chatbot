@@ -63,6 +63,8 @@ final class Queue {
 				$version
 			)
 		);
+
+		Indexer::schedule();
 	}
 
 	/**
@@ -100,6 +102,8 @@ final class Queue {
 			)
 		);
 
+		Indexer::schedule();
+
 		// Affected rows would count an overwritten row twice.
 		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE {$where}", $wpdb->posts ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared above.
 	}
@@ -129,6 +133,8 @@ final class Queue {
 			)
 		);
 		// phpcs:enable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		Indexer::schedule();
 	}
 
 	/**
@@ -157,6 +163,8 @@ final class Queue {
 			)
 		);
 		// phpcs:enable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		Indexer::schedule();
 
 		return (int) $changed;
 	}
@@ -285,6 +293,8 @@ final class Queue {
 	 */
 	public static function retry_failed( ?int $post_id = null ): int {
 		global $wpdb;
+
+		Indexer::schedule();
 
 		$now    = self::now();
 		$values = array(

@@ -22,5 +22,6 @@ final class Plugin {
 		Admin::register();
 		Rest::register();
 		Post_Watcher::register();
+		Indexer::register();
 	}
 }

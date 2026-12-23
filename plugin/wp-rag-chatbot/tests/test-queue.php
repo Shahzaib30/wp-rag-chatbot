@@ -55,6 +55,8 @@ class WPRAG_Queue_Test extends WPRAG_TestCase {
 
 	public function test_enqueue_is_one_statement() {
 		global $wpdb;
+		// Scheduling the cron event is done once, not for each post.
+		\WPRAG\Indexer::schedule();
 		$queries = array();
 		$log     = static function ( $query ) use ( &$queries ) {
 			$queries[] = $query;
