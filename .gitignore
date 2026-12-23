@@ -10,6 +10,10 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# PHP
+vendor/
+.phpunit.result.cache
+
 # Node / browser tests
 node_modules/
 test-results/

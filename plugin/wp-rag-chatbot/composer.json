@@ -1,0 +1,19 @@
+{
+	"name": "wprag/wp-rag-chatbot",
+	"description": "Development tooling for the WP RAG Chatbot plugin. Nothing here ships with it.",
+	"type": "wordpress-plugin",
+	"require-dev": {
+		"phpcompatibility/phpcompatibility-wp": "^2.1",
+		"phpunit/phpunit": "^9.6",
+		"wp-coding-standards/wpcs": "^3.1",
+		"yoast/phpunit-polyfills": "^4.0"
+	},
+	"config": {
+		"allow-plugins": {
+			"dealerdirect/phpcodesniffer-composer-installer": true
+		},
+		"platform": {
+			"php": "8.1"
+		}
+	}
+}

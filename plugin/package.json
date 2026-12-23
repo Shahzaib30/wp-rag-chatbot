@@ -1,0 +1,14 @@
+{
+  "name": "wp-rag-chatbot-tooling",
+  "private": true,
+  "scripts": {
+    "env:start": "wp-env start",
+    "composer": "wp-env run tests-cli --env-cwd=wp-content/plugins/wp-rag-chatbot -- composer",
+    "test:php": "wp-env run tests-cli --env-cwd=wp-content/plugins/wp-rag-chatbot -- vendor/bin/phpunit",
+    "lint:php": "wp-env run tests-cli --env-cwd=wp-content/plugins/wp-rag-chatbot -- vendor/bin/phpcs",
+    "test:js": "node --test \"tests-js/**/*.test.js\""
+  },
+  "devDependencies": {
+    "@wordpress/env": "^12.4.1"
+  }
+}

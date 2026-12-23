@@ -1,0 +1,9 @@
+.distignore
+.phpunit.result.cache
+composer.json
+composer.lock
+phpcs.xml.dist
+phpunit.xml.dist
+tests
+vendor
+node_modules
