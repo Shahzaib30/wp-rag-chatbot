@@ -21,6 +21,7 @@ final class Plugin {
 		Schema::maybe_upgrade();
 		Admin::register();
 		Rest::register();
+		Widget::register();
 		Post_Watcher::register();
 		Indexer::register();
 	}

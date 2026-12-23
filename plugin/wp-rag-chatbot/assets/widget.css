@@ -1,0 +1,398 @@
+/* Loaded into the widget's shadow root on first open. The page's styles do not reach in here. */
+
+:host {
+	all: initial;
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+[hidden] {
+	display: none !important;
+}
+
+.panel {
+	--bg: #ffffff;
+	--text: #1c1e21;
+	--muted: #5a6069;
+	--line: #d5d9de;
+	--field-line: #7d848d;
+	--soft: #f1f3f5;
+	--error: #b3261e;
+
+	position: fixed;
+	bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+	display: flex;
+	flex-direction: column;
+	width: 380px;
+	max-width: calc(100vw - 40px);
+	height: 600px;
+	max-height: calc(100vh - 40px);
+	max-height: calc(100dvh - 40px);
+	overflow: hidden;
+	border: 1px solid var(--line);
+	border-radius: 14px;
+	background: var(--bg);
+	box-shadow: 0 10px 36px rgba(0, 0, 0, 0.22);
+	color: var(--text);
+	color-scheme: light;
+	font: 400 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	text-align: start;
+	animation: appear 160ms ease-out;
+}
+
+.panel.right {
+	right: calc(20px + env(safe-area-inset-right, 0px));
+}
+
+.panel.left {
+	left: calc(20px + env(safe-area-inset-left, 0px));
+}
+
+@keyframes appear {
+	from {
+		opacity: 0;
+		transform: translateY(10px);
+	}
+}
+
+button,
+textarea {
+	margin: 0;
+	font: inherit;
+	color: inherit;
+}
+
+button {
+	cursor: pointer;
+	touch-action: manipulation;
+}
+
+p,
+ul,
+ol,
+h2 {
+	margin: 0;
+	padding: 0;
+}
+
+a {
+	color: inherit;
+}
+
+:focus-visible {
+	outline: 3px solid var(--text);
+	outline-offset: 2px;
+}
+
+.visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+/* Header */
+
+.header {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: 8px;
+	padding-block: 6px;
+	padding-inline: 16px 6px;
+	border-bottom: 1px solid var(--line);
+	background: var(--wprag-color);
+	color: var(--wprag-on-color);
+}
+
+.heading {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	font-size: 17px;
+	font-weight: 600;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.close {
+	display: flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 44px;
+	height: 44px;
+	padding: 0;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+}
+
+.close:focus-visible {
+	outline-color: var(--wprag-on-color);
+	outline-offset: -4px;
+}
+
+/* Conversation */
+
+.log {
+	position: relative;
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding: 16px;
+}
+
+.log:focus-visible {
+	outline-offset: -3px;
+}
+
+.list {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+
+.message {
+	max-width: 100%;
+	overflow-wrap: anywhere;
+}
+
+.message p {
+	white-space: pre-wrap;
+}
+
+.user {
+	align-self: flex-end;
+	max-width: 85%;
+	padding: 8px 14px;
+	border: 1px solid var(--line);
+	border-radius: 14px;
+	border-end-end-radius: 4px;
+	background: var(--wprag-color);
+	color: var(--wprag-on-color);
+}
+
+.assistant .body {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.body ul {
+	padding-inline-start: 22px;
+}
+
+code {
+	padding: 1px 5px;
+	border-radius: 4px;
+	background: var(--soft);
+	font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace;
+}
+
+.cite {
+	position: relative;
+	min-width: 26px;
+	padding: 0 3px;
+	border: 0;
+	border-radius: 4px;
+	background: var(--soft);
+	font-size: 14px;
+	line-height: 22px;
+	text-decoration: underline;
+}
+
+/* Makes the small number easy to tap without spreading the lines. */
+.cite::after {
+	content: "";
+	position: absolute;
+	inset-block-start: 50%;
+	left: 50%;
+	width: 44px;
+	height: 44px;
+	transform: translate(-50%, -50%);
+}
+
+.extra:not(:empty) {
+	margin-block-start: 8px;
+}
+
+.body:empty + .extra {
+	margin-block-start: 0;
+}
+
+.sources-title {
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.sources {
+	list-style: none;
+	font-size: 15px;
+}
+
+.sources li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.sources li > :last-child {
+	display: flex;
+	align-items: center;
+	min-width: 0;
+	min-height: 44px;
+}
+
+.number {
+	flex: none;
+	min-width: 16px;
+	color: var(--muted);
+	text-align: end;
+}
+
+.note {
+	color: var(--muted);
+	font-size: 14px;
+}
+
+.error {
+	color: var(--error);
+}
+
+.retry {
+	min-width: 44px;
+	min-height: 44px;
+	margin-block-start: 8px;
+	padding: 0 18px;
+	border: 1px solid var(--field-line);
+	border-radius: 10px;
+	background: var(--bg);
+	font-weight: 600;
+}
+
+/* Composer */
+
+.notice:not(:empty) {
+	flex: none;
+	padding: 8px 16px;
+	border-top: 1px solid var(--line);
+	font-size: 14px;
+}
+
+.composer {
+	display: flex;
+	flex: none;
+	align-items: flex-end;
+	gap: 8px;
+	padding: 12px;
+	border-top: 1px solid var(--line);
+}
+
+.input {
+	flex: 1;
+	min-width: 0;
+	min-height: 46px;
+	max-height: 130px;
+	padding: 10px 12px;
+	border: 1px solid var(--field-line);
+	border-radius: 10px;
+	background: var(--bg);
+	resize: none;
+}
+
+.input::placeholder {
+	color: var(--muted);
+	opacity: 1;
+}
+
+.input:focus-visible {
+	outline-width: 2px;
+	outline-offset: 0;
+}
+
+.send {
+	display: flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 46px;
+	height: 46px;
+	padding: 0;
+	border: 1px solid var(--line);
+	border-radius: 10px;
+	background: var(--wprag-color);
+	color: var(--wprag-on-color);
+}
+
+button:disabled {
+	cursor: default;
+	opacity: 0.45;
+}
+
+.footer {
+	flex: none;
+	padding: 0 16px 6px;
+	color: var(--muted);
+	font-size: 13px;
+	text-align: center;
+}
+
+.footer a {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 44px;
+	min-height: 44px;
+}
+
+@media (prefers-color-scheme: dark) {
+	.panel {
+		--bg: #1b1d21;
+		--text: #eceef0;
+		--muted: #a9b0b8;
+		--line: #3a3f46;
+		--field-line: #8a919a;
+		--soft: #2c3036;
+		--error: #ffb4ab;
+
+		color-scheme: dark;
+	}
+}
+
+@media (max-width: 480px) {
+	.panel,
+	.panel.left,
+	.panel.right {
+		inset: 0;
+		width: 100%;
+		max-width: none;
+		height: 100vh;
+		height: 100dvh;
+		max-height: none;
+		padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+		padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+		border: 0;
+		border-radius: 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	* {
+		animation: none !important;
+		transition: none !important;
+	}
+}
+
+@media print {
+	:host {
+		display: none !important;
+	}
+}

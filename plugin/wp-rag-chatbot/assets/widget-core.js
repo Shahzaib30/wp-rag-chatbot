@@ -320,6 +320,72 @@
 		return ERROR_CODES.includes( code ) ? strings[ code ] : strings.generic;
 	}
 
+	/**
+	 * Keeps only what the interface may read of a list of sources. The list comes from
+	 * the network or from storage, so nothing about it is certain.
+	 *
+	 * @param {*} sources The list as received.
+	 * @return {Array} [ { n, title, url } ], where url is null unless it may be linked.
+	 */
+	function cleanSources( sources ) {
+		return ( Array.isArray( sources ) ? sources : [] )
+			.filter( ( source ) => source && Number.isInteger( source.n ) && source.n > 0 )
+			.map( ( { n, title, url } ) => {
+				const link = safeUrl( url );
+				const name = 'string' === typeof title ? title.trim() : '';
+				return { n, title: name || link || String( n ), url: link };
+			} );
+	}
+
+	/**
+	 * Tells whether a pass may be sent to an address: over https, or over http when the
+	 * page itself is http or the address is this machine.
+	 *
+	 * @param {string} url          The chat URL from WordPress.
+	 * @param {string} pageProtocol The page's location.protocol.
+	 * @return {boolean} Whether to use it.
+	 */
+	function isChatUrl( url, pageProtocol ) {
+		const safe = safeUrl( url );
+		if ( null === safe ) {
+			return false;
+		}
+		const { protocol, hostname } = new URL( safe );
+		return 'https:' === protocol || 'http:' === pageProtocol || [ 'localhost', '127.0.0.1', '[::1]' ].includes( hostname );
+	}
+
+	/**
+	 * Works out what a screen reader has yet to hear of an answer that is growing.
+	 *
+	 * @param {string}  announced What was announced so far, as returned before.
+	 * @param {string}  text      The answer now.
+	 * @param {boolean} finished  Whether the answer is complete. If not, its last word is held back.
+	 * @return {Object} { announced, add }, where add is the text to announce now.
+	 */
+	function nextAnnouncement( announced, text, finished ) {
+		let ready = text;
+		if ( ! finished ) {
+			ready = text.slice( 0, Math.max( text.lastIndexOf( ' ' ), text.lastIndexOf( '\n' ) ) + 1 );
+		}
+		ready = ready.replace( /\*\*|\x60/g, '' );
+		// A replaced answer does not continue the old one, so all of it is new.
+		return { announced: ready, add: ready.startsWith( announced ) ? ready.slice( announced.length ) : ready };
+	}
+
+	const UNFINISHED = [ 'streaming', 'stopped', 'error' ];
+
+	// The status is kept only when the answer did not complete.
+	function readMessage( { role, text, sources, status, code } ) {
+		const message = { role, text, sources: Array.isArray( sources ) ? sources : [] };
+		if ( UNFINISHED.includes( status ) ) {
+			message.status = status;
+			if ( 'error' === status && 'string' === typeof code ) {
+				message.code = code;
+			}
+		}
+		return message;
+	}
+
 	function readState( value ) {
 		const state = { cid: null, messages: [], answered: 0, lead: null };
 		if ( ! value || ! Array.isArray( value.messages ) ) {
@@ -331,7 +397,7 @@
 		state.messages = value.messages
 			.filter( ( message ) => message && 'string' === typeof message.role && 'string' === typeof message.text )
 			.slice( -MAX_MESSAGES )
-			.map( ( { role, text, sources } ) => ( { role, text, sources: Array.isArray( sources ) ? sources : [] } ) );
+			.map( readMessage );
 		if ( Number.isInteger( value.answered ) && value.answered > 0 ) {
 			state.answered = value.answered;
 		}
@@ -375,6 +441,9 @@
 		readableTextColor,
 		safeUrl,
 		messageFor,
+		cleanSources,
+		isChatUrl,
+		nextAnnouncement,
 		createStore,
 	};
 
