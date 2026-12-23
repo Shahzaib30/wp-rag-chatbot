@@ -8,6 +8,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
+from langsmith import tracing_context
 
 from wprag.chat import retrieve
 from wprag.chat.prompts import (
@@ -335,7 +336,9 @@ async def run_chat(
     """
     # Events go straight to the caller rather than through LangGraph's stream writer, which would
     # queue them: this way each is passed on at once, and an emit that fails ends the model call.
-    state = await _GRAPH.ainvoke(
-        {"question": question}, context=_Context(site, history, deps, emit)
-    )
+    # Tracing would send the chat to a third party, so it is off whatever the environment says.
+    with tracing_context(enabled=False):
+        state = await _GRAPH.ainvoke(
+            {"question": question}, context=_Context(site, history, deps, emit)
+        )
     return state["result"]

@@ -7,19 +7,25 @@ import traceback
 from contextlib import asynccontextmanager
 
 import httpx
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 
 from wprag.api import admin, chat, conversations, health, ingest, site
+from wprag.api.body import BodyLimit
 from wprag.config import Settings, get_settings
-from wprag.db import dispose_engine
+from wprag.db import dispose_engine, only_api_process
 from wprag.errors import ApiError, error_response
 from wprag.limits import ChatSlots
 from wprag.llm.provider import OpenAICompatibleModel
 from wprag.ml.embedder import FastEmbedEmbedder
 from wprag.ml.reranker import FastEmbedReranker
 from wprag.security.masking import MaskingFilter
+
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+MAX_LOGGED_PATH = 200  # characters
+MIN_OPERATOR_TOKEN = 32  # characters
 
 logger = logging.getLogger("wprag.api")
 
@@ -49,10 +55,21 @@ def install_log_masking() -> None:
 def _configure_logging() -> None:
     install_log_masking()
     if not logging.root.handlers:
-        logging.root.addHandler(logging.StreamHandler())
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        logging.root.addHandler(handler)
     logging.getLogger("wprag").setLevel(logging.INFO)
     # Replaced by AccessLog: uvicorn's line has the query string and cannot be masked.
     logging.getLogger("uvicorn.access").disabled = True
+
+
+def _loggable(path: str) -> str:
+    # Escaped, so a newline in the path cannot start a forged log line.
+    path = path.encode("unicode_escape").decode("ascii")
+    if len(path) > MAX_LOGGED_PATH:
+        # Cut between segments: half an address or key would not be recognised and masked.
+        path = path[: MAX_LOGGED_PATH - 4].rpartition("/")[0] + "/..."
+    return path
 
 
 class AccessLog:
@@ -88,17 +105,19 @@ class AccessLog:
                 )
                 await response(scope, receive, record_status)
         finally:
-            # Escaped, so a newline in the path cannot start a forged log line.
-            path = scope["path"].encode("unicode_escape").decode("ascii")
             logger.info(
-                "%s %s %s site=%s", scope["method"], path, status or "-", state.get("site_id", "-")
+                "%s %s %s site=%s",
+                scope["method"],
+                _loggable(scope["path"]),
+                status or "-",
+                state.get("site_id", "-"),
             )
 
 
 async def _api_error(request: Request, error: ApiError):
-    # Set by the chat endpoint once the origin is accepted, so that the widget can read the error.
-    headers = getattr(request.state, "cors_headers", None)
-    return error_response(error.code, error.message, headers=headers)
+    # Set by the chat endpoint, so that the widget can read the error.
+    cors = getattr(request.state, "cors_headers", None) or {}
+    return error_response(error.code, error.message, headers={**cors, **error.headers})
 
 
 async def _validation_error(request: Request, error: RequestValidationError):
@@ -121,12 +140,18 @@ async def _lifespan(app: FastAPI):
 
 
 def create_app(
-    settings: Settings, embedder=None, reranker=None, chat_model=None, *, api_docs: bool = True
+    settings: Settings,
+    embedder=None,
+    reranker=None,
+    chat_model=None,
+    *,
+    api_docs: bool = True,
+    lifespan=_lifespan,
 ) -> FastAPI:
     _configure_logging()
     app = FastAPI(
         title="wprag",
-        lifespan=_lifespan,
+        lifespan=lifespan,
         docs_url="/docs" if api_docs else None,
         redoc_url="/redoc" if api_docs else None,
         openapi_url="/openapi.json" if api_docs else None,
@@ -136,13 +161,30 @@ def create_app(
     app.state.reranker = reranker
     app.state.chat_model = chat_model
     app.state.chat_slots = ChatSlots()
-    app.add_middleware(AccessLog)
+    app.add_middleware(BodyLimit, limit=settings.max_ingest_bytes)
+    app.add_middleware(AccessLog)  # last, so that it is the outermost and logs every request
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(HTTPException, _http_error)
     for module in (health, site, admin, ingest, chat, conversations):
         app.include_router(module.router)
     return app
+
+
+def _check_settings(settings: Settings) -> None:
+    """Refuses settings with which the API would start, and then fail at every chat."""
+    if not settings.deepseek_api_key.strip():
+        raise RuntimeError("Set DEEPSEEK_API_KEY: no question can be answered without it")
+    try:
+        Fernet(settings.master_key)
+    except ValueError:
+        raise RuntimeError(
+            "WPRAG_MASTER_KEY is not a Fernet key; the README says how to make one"
+        ) from None
+    if len(settings.operator_token) < MIN_OPERATOR_TOKEN:
+        raise RuntimeError(
+            f"WPRAG_OPERATOR_TOKEN must have at least {MIN_OPERATOR_TOKEN} characters"
+        )
 
 
 def build_app() -> FastAPI:
@@ -158,6 +200,7 @@ def build_app() -> FastAPI:
             "The API must run as exactly one process: unset WEB_CONCURRENCY or set it to 1"
         )
     settings = get_settings()
+    _check_settings(settings)
     client = httpx.AsyncClient()
     chat_model = OpenAICompatibleModel(
         settings.llm_base_url,
@@ -166,11 +209,11 @@ def build_app() -> FastAPI:
         settings.llm_extra_body,
         client=client,
     )
-    app = create_app(settings, chat_model=chat_model, api_docs=False)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with client, _lifespan(app):
+        # The lock comes before the models, so a second process is refused at once.
+        async with client, _lifespan(app), only_api_process():
             app.state.embedder = await asyncio.to_thread(
                 FastEmbedEmbedder, settings.embedding_model, settings.model_cache_dir
             )
@@ -179,5 +222,4 @@ def build_app() -> FastAPI:
             )
             yield
 
-    app.router.lifespan_context = lifespan
-    return app
+    return create_app(settings, chat_model=chat_model, api_docs=False, lifespan=lifespan)

@@ -1,10 +1,12 @@
 import logging
+import re
+import time
 
 import pytest
 from conftest import LoadedService, auth
 from httpx import ASGITransport, AsyncClient
 
-from wprag.api.app import create_app
+from wprag.api.app import _configure_logging, create_app
 from wprag.security.keys import generate_api_key
 
 
@@ -47,8 +49,9 @@ async def test_revoked_key_rejected(client, site_with_key, operator_headers):
     assert (await client.get("/v1/ping", headers=auth(key))).status_code == 401
 
 
-@pytest.mark.parametrize("token", ["", "test-operator-toke", "test-operator-token2"])
-async def test_operator_token_must_match_exactly(client, token):
+@pytest.mark.parametrize("change", [lambda t: "", lambda t: t[:-1], lambda t: t + "2"])
+async def test_operator_token_must_match_exactly(client, settings, change):
+    token = change(settings.operator_token)
     r = await client.post("/v1/admin/sites", headers=auth(token), json={})
     assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_key"
 
@@ -108,6 +111,28 @@ async def test_access_log_cannot_be_forged_through_the_path(client, caplog):
     assert access_lines(caplog) == ["GET /a\\nGET /forged 200/[email] 404 site=-"]
 
 
+async def test_long_path_is_cut_and_cannot_stall_the_log(app, caplog):
+    # Straight to the app: httpx refuses a path this long, uvicorn does not.
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "GET", "path": "/" + "a'" * 32_000, "headers": []}
+    scope |= {"query_string": b"", "root_path": "", "http_version": "1.1", "scheme": "http"}
+    start = time.perf_counter()
+    await app(scope, None, send)
+    assert time.perf_counter() - start < 0.2
+    assert sent[0]["status"] == 404
+    assert access_lines(caplog) == ["GET /... 404 site=-"]
+
+
+async def test_cut_path_never_ends_in_half_an_address(client, caplog):
+    await client.get("/" + "a" * 180 + "/visitor@example.com")
+    [line] = access_lines(caplog)
+    assert line == f"GET /{'a' * 180}/... 404 site=-"
+
+
 async def test_unhandled_error_is_reported_without_its_message(settings, caplog):
     app = create_app(settings, LoadedService(), LoadedService(), LoadedService())
 
@@ -147,6 +172,15 @@ def test_masking_reaches_handlers_added_later(app):
     finally:
         logger.removeHandler(handler)
     assert seen == ["from [email]"]
+
+
+def test_log_lines_start_with_the_time(monkeypatch):
+    monkeypatch.setattr(logging.root, "handlers", [])
+    _configure_logging()
+    [handler] = logging.root.handlers
+    record = logging.makeLogRecord({"name": "wprag.api", "levelname": "INFO", "msg": "hi"})
+    line = handler.format(record)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} INFO wprag\.api hi", line)
 
 
 def test_uvicorn_access_log_is_off_and_its_records_are_left_alone(app):

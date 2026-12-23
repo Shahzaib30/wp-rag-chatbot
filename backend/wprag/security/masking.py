@@ -9,7 +9,8 @@ _PASS = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}")
 
 # The lookbehind stops a long run without an "@" from being rescanned at every character.
 # An apostrophe may be inside an address but not start one, so a quoted address keeps its quotes.
-_EMAIL = re.compile(r"(?<![\w.%+-])[\w.%+-][\w.%+'-]*@[\w-]+(?:\.[\w-]+)+")
+# The part before the "@" has at most 64 characters, and the bound keeps the search linear.
+_EMAIL = re.compile(r"(?<![\w.%+-])[\w.%+-][\w.%+'-]{0,63}@[\w-]+(?:\.[\w-]+)+")
 # ASCII boundaries, so that a number written against non-Latin text is still found.
 _DIGIT_RUN = re.compile(r"(?<![A-Za-z0-9_])\d(?:[ -]?\d){12,}(?![A-Za-z0-9_])")
 _PHONE = re.compile(r"(?<![A-Za-z0-9_])[+(]{0,2}\d(?:[ ()-]{0,3}\d)+(?![A-Za-z0-9_])")

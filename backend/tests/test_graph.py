@@ -1,6 +1,7 @@
 import asyncio
 import re
 
+import langsmith
 import pytest
 
 from wprag import db
@@ -460,6 +461,29 @@ async def test_no_database_session_is_open_while_a_model_runs(indexed_site, sett
     deps = ChatDeps(Embedder(), Reranker(), Model(["Yes [1]."]), settings)
     await run_chat(indexed_site, QUESTION, [], deps, emit)
     assert open_sessions == [0, 0, 0, 0]
+
+
+async def test_tracing_is_off_even_if_the_environment_turns_it_on(run, monkeypatch):
+    # Tracing would send the chat to a third party.
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+    langsmith.utils.get_env_var.cache_clear()
+    monkeypatch.setattr(langsmith.Client, "create_run", lambda *args, **kwargs: None)
+    seen = []
+
+    class Model(FakeChatModel):
+        async def stream(self, messages, max_tokens):
+            seen.append(langsmith.utils.tracing_is_enabled())
+            async for piece in super().stream(messages, max_tokens):
+                yield piece
+
+    try:
+        assert langsmith.utils.tracing_is_enabled()
+        await run(model=Model(["Yes [1]."]))
+    finally:
+        monkeypatch.undo()
+        langsmith.utils.get_env_var.cache_clear()
+    assert seen == [False]
 
 
 async def test_answers_come_only_from_the_given_site(run, two_indexed_sites):

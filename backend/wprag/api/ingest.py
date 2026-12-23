@@ -4,14 +4,13 @@ from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.exceptions import RequestValidationError
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from fastapi import APIRouter, Depends
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import Text, all_, delete, func, literal, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from wprag.api.admin import Origin, text_of
-from wprag.api.body import read_limited
+from wprag.api.body import body_of
 from wprag.auth import SiteContext, require_api_key
 from wprag.db import tenant_session
 from wprag.models import Document, IngestJob
@@ -56,30 +55,14 @@ class ValidIds(BaseModel):
     valid_ids: list[ExternalId] = Field(max_length=MAX_VALID_IDS)
 
 
-def _body_of(model: type[BaseModel]):
-    """A body of at most max_ingest_bytes, read only once the caller's key is accepted.
-
-    FastAPI reads a declared body whole, before any dependency, so this reads it itself.
-    """
-
-    async def read(request: Request, caller: Caller):
-        body = await read_limited(request, request.app.state.settings.max_ingest_bytes)
-        try:
-            return model.model_validate_json(body)
-        except ValidationError as error:
-            raise RequestValidationError(error.errors()) from None
-
-    return Depends(read)
-
-
 def _url_allowed(url: str, allowed_origins: list[str]) -> bool:
     try:
         parts = urlsplit(url)
-        # A browser ends the host at a backslash, urlsplit does not: the two would disagree.
-        if "\\" in parts.netloc:
+        # A browser ends the host at a backslash, urlsplit does not: the two would disagree. And a
+        # URL with a user or password would be shown to visitors as it is.
+        if "\\" in parts.netloc or "@" in parts.netloc:
             return False
-        host_and_port = parts.netloc.rpartition("@")[2]
-        return _origin.validate_python(f"{parts.scheme}://{host_and_port}") in allowed_origins
+        return _origin.validate_python(f"{parts.scheme}://{parts.netloc}") in allowed_origins
     except ValueError:  # not a URL, or not one with an origin
         return False
 
@@ -105,7 +88,7 @@ def _job(document: IncomingDocument, site_id) -> IngestJob:
 
 
 @router.post("/ingest", status_code=202)
-async def ingest(caller: Caller, batch: Annotated[Batch, _body_of(Batch)]):
+async def ingest(caller: Caller, batch: Annotated[Batch, body_of(Batch, require_api_key)]):
     jobs, rejected = [], []
     for document in batch.documents:
         reason = _refusal(document, caller.site.allowed_origins)
@@ -119,7 +102,7 @@ async def ingest(caller: Caller, batch: Annotated[Batch, _body_of(Batch)]):
 
 
 @router.post("/ingest/finish")
-async def finish(caller: Caller, body: Annotated[ValidIds, _body_of(ValidIds)]):
+async def finish(caller: Caller, body: Annotated[ValidIds, body_of(ValidIds, require_api_key)]):
     # One array parameter: a statement takes too few parameters to list every id.
     valid = literal(body.valid_ids, ARRAY(Text))
     async with tenant_session(caller.site.id) as s:

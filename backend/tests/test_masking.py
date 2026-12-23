@@ -1,4 +1,5 @@
 import logging
+import time
 from uuid import uuid4
 
 import pytest
@@ -67,6 +68,18 @@ def test_mask_pii_leaves_uuids_alone(text):
 def test_mask_pii_still_masks_around_a_uuid():
     uuid = "12345678-1234-4234-8234-123456789012"
     assert mask_pii(f"4111111111111111 {uuid} +44 20 7946 0958") == f"[card] {uuid} [phone]"
+
+
+@pytest.mark.parametrize("unit", ["a'", "a@", "a@b", "a.", "a'b@c-"])
+def test_long_adversarial_text_is_masked_quickly(unit):
+    text = (unit * 64_000)[:64_000]
+    start = time.perf_counter()
+    mask_pii(text)
+    assert time.perf_counter() - start < 0.2
+
+
+def test_longest_valid_local_part_is_masked():
+    assert mask_pii(f"{'x' * 64}@example.com") == "[email]"
 
 
 def test_logging_filter_masks_secrets(caplog, log):

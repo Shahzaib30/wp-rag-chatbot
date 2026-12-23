@@ -72,6 +72,12 @@ def error_code(response) -> str:
     return response.json()["error"]["code"]
 
 
+def assert_readable(response) -> None:
+    """The browser lets the widget read the response."""
+    assert response.headers["access-control-allow-origin"] == ORIGIN["Origin"]
+    assert response.headers["vary"] == "Origin"
+
+
 class Visitor:
     """Sends one chat request straight to the ASGI app and reads the stream as it is sent.
 
@@ -190,7 +196,12 @@ async def test_unknown_kid_and_bad_signature_look_the_same(post, new_pass):
         r = await post(token)
         assert r.status_code == unknown.status_code == 401
         assert r.json() == unknown.json()
-        assert "access-control-allow-origin" not in r.headers
+        assert_readable(r)
+
+
+async def test_error_before_the_site_is_known_without_an_origin(post):
+    r = await post("garbage", headers={})
+    assert r.status_code == 401 and "access-control-allow-origin" not in r.headers
 
 
 @pytest.mark.parametrize("origin", ["https://evil.test", "https://shop.test.evil.test", "null"])
@@ -247,6 +258,7 @@ async def test_message_limits(post, new_pass, indexed_site):
 async def test_malformed_body(chat_client, body):
     r = await chat_client.post("/v1/chat", headers=ORIGIN, content=body)
     assert r.status_code == 422 and error_code(r) == "invalid_request"
+    assert_readable(r)
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -258,6 +270,7 @@ async def test_body_limit(chat_client, chunked):
     content = pieces() if chunked else b"x" * (16 * 1024 + 1)
     r = await chat_client.post("/v1/chat", headers=ORIGIN, content=content)
     assert r.status_code == 413 and error_code(r) == "too_large"
+    assert_readable(r)
 
 
 async def test_unstorable_characters_are_dropped(chat_client, new_pass, indexed_site):
@@ -440,6 +453,8 @@ async def test_concurrent_chat_limit(app, post, new_pass, fake_model, indexed_si
     p = new_pass()
     r = await post(p)
     assert r.status_code == 429 and error_code(r) == "too_many_chats"
+    assert r.headers["retry-after"] == "5"
+    assert_readable(r)
     await visitor.leave()
     fake_model.delay = 0
     assert (await post(p)).status_code == 200  # the refusal did not use up the pass

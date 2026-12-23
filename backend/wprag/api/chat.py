@@ -70,15 +70,18 @@ async def _check_pass(token: str, master_key: str) -> tuple[Site, PassClaims]:
         raise refused from None
 
 
-def _check_origin(request: Request, site: Site) -> str:
-    origin = request.headers.get("origin", "")
+def _readable_by(origin: str) -> dict[str, str]:
+    """The headers that let a page of this origin read the response."""
+    return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+
+
+def _check_origin(origin: str, site: Site) -> None:
     try:
         allowed = _origin.validate_python(origin) in site.allowed_origins
     except ValueError:  # none, or "null"
         allowed = False
     if not allowed:
         raise ApiError("origin_not_allowed", "Chat is not allowed from this origin")
-    return origin
 
 
 def _storable(text: str) -> str:
@@ -258,16 +261,24 @@ class _AnswerStream(StreamingResponse):
 @router.post("/chat")
 async def chat(request: Request):
     services = request.app.state
+    origin = request.headers.get("origin", "")
+    # Sent with the errors. Until the site is known any origin may read them, as in the preflight.
+    request.state.cors_headers = _readable_by(origin) if origin else None
     token, message = _parse(await read_limited(request, MAX_BODY_BYTES))
     site, claims = await _check_pass(token, services.settings.master_key)
     request.state.site_id = site.id
-    cors = {"Access-Control-Allow-Origin": _check_origin(request, site), "Vary": "Origin"}
-    request.state.cors_headers = cors  # for the errors from here on
+    request.state.cors_headers = None
+    _check_origin(origin, site)
+    request.state.cors_headers = cors = _readable_by(origin)
     text = _check_message(message, services.settings.max_message_chars)
     await _check_conversation_and_cap(site, claims)
 
     if not services.chat_slots.acquire(site.id, site.max_concurrent_chats):
-        raise ApiError("too_many_chats", "Too many chats are running; try again in a moment")
+        raise ApiError(
+            "too_many_chats",
+            "Too many chats are running; try again in a moment",
+            headers={"Retry-After": "5"},
+        )
     try:
         question, history, counted_on = await _store_question(site, claims, text)
     except BaseException:
@@ -295,5 +306,5 @@ async def preflight(request: Request):
         "Vary": "Origin",
     }
     if origin := request.headers.get("origin"):
-        headers["Access-Control-Allow-Origin"] = origin
+        headers |= _readable_by(origin)
     return Response(status_code=204, headers=headers)

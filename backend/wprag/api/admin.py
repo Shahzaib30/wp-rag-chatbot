@@ -17,6 +17,7 @@ from pydantic import (
 )
 from sqlalchemy import func, select
 
+from wprag.api.body import SMALL_BODY, body_of
 from wprag.api.conversations import ConversationId, read_conversation
 from wprag.auth import require_operator
 from wprag.config import get_settings
@@ -146,7 +147,7 @@ router = APIRouter(prefix="/v1/admin/sites", dependencies=[Depends(require_opera
 
 
 @router.post("", status_code=201)
-async def post_site(body: NewSite):
+async def post_site(body: Annotated[NewSite, body_of(NewSite, require_operator, SMALL_BODY)]):
     site = await create_site(**body.model_dump(exclude_none=True))
     return {"id": site.id, **{field: getattr(site, field) for field in NewSite.model_fields}}
 

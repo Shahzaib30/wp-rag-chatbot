@@ -8,7 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import delete, func, select
 
-from wprag.api.app import install_log_masking
+from wprag.api.app import LOG_FORMAT, install_log_masking
 from wprag.config import get_settings
 from wprag.db import system_session, tenant_session
 from wprag.ingest.worker import run_one_job
@@ -83,7 +83,7 @@ async def _work(embedder: Embedder) -> None:
 
 def main() -> None:
     install_log_masking()
-    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.basicConfig(format=LOG_FORMAT)
     logging.getLogger("wprag").setLevel(logging.INFO)
     settings = get_settings()
     embedder = FastEmbedEmbedder(settings.embedding_model, settings.model_cache_dir)

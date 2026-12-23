@@ -12,9 +12,9 @@ class Settings(BaseSettings):
     )
 
     database_url: str
-    owner_database_url: str
+    owner_database_url: str | None = None  # for the migrations only
     master_key: str  # Fernet key
-    operator_token: str
+    operator_token: str = ""  # for the API only, which refuses to start without it
     deepseek_api_key: str = Field("", validation_alias="DEEPSEEK_API_KEY")
     llm_base_url: str = "https://api.deepseek.com"
     llm_model: str = "deepseek-flash"

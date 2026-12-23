@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import delete, update
 
 from wprag.api.admin import DontKnowText, Language
+from wprag.api.body import SMALL_BODY, body_of
 from wprag.auth import SiteContext, require_api_key
 from wprag.db import system_session, tenant_session
 from wprag.models import Conversation, Document, IngestJob, Site
@@ -35,7 +36,10 @@ async def ping(caller: Caller):
 
 
 @router.put("/site/settings")
-async def put_settings(body: SiteSettings, caller: Caller):
+async def put_settings(
+    body: Annotated[SiteSettings, body_of(SiteSettings, require_api_key, SMALL_BODY)],
+    caller: Caller,
+):
     async with system_session() as s:
         saved = await s.execute(
             update(Site)

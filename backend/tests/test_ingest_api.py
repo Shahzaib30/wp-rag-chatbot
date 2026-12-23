@@ -86,6 +86,10 @@ async def test_foreign_url_rejected_per_document(client, site_with_key):
         "http://shop.test/x",
         "https://shop.test:8443/x",
         "https://shop.test@evil.test/x",
+        # Credentials would be stored, and shown to visitors in a source link.
+        "https://user:pw@shop.test/x",
+        "https://user@shop.test/x",
+        "https://@shop.test/x",
         # A browser reads the backslash as a slash and goes to evil.test.
         "https://evil.test\\@shop.test/x",
         "https://shop.test:port/x",
@@ -102,9 +106,7 @@ async def test_origin_match_is_exact(client, site_with_key, url):
     assert await jobs(site) == []
 
 
-@pytest.mark.parametrize(
-    "url", ["HTTPS://Shop.Test/x", "https://shop.test:443/x", "https://user:pw@shop.test/x"]
-)
+@pytest.mark.parametrize("url", ["HTTPS://Shop.Test/x", "https://shop.test:443/x"])
 async def test_same_origin_written_differently_is_allowed(client, site_with_key, url):
     _, key = site_with_key
     assert (await ingest(client, key, doc(1, url=url))).json()["queued"] == ["1"]

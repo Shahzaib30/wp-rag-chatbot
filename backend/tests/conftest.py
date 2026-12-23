@@ -45,8 +45,8 @@ os.environ.update(
     WPRAG_OWNER_DATABASE_URL=f"postgresql+asyncpg://wprag_owner:wprag_owner_local@{DB_AT}",
     WPRAG_APP_DB_PASSWORD="wprag_app_local",
     WPRAG_MASTER_KEY=Fernet.generate_key().decode(),
-    WPRAG_OPERATOR_TOKEN="test-operator-token",
-    DEEPSEEK_API_KEY="",
+    WPRAG_OPERATOR_TOKEN="test-operator-token-0123456789abcdef",
+    DEEPSEEK_API_KEY="not-a-real-key",
 )
 
 

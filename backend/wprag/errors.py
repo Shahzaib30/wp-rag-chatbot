@@ -24,10 +24,11 @@ STATUS = {
 
 
 class ApiError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, headers: Mapping[str, str] | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.headers = headers or {}
 
 
 def error_response(

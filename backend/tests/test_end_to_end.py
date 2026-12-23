@@ -98,5 +98,39 @@ def test_build_app_accepts_one_process(stub_models, monkeypatch):
     assert app_module.build_app().state.chat_model
 
 
+@pytest.mark.parametrize(
+    ("setting", "value", "variable"),
+    [
+        ("deepseek_api_key", "", "DEEPSEEK_API_KEY"),
+        ("deepseek_api_key", "  ", "DEEPSEEK_API_KEY"),
+        ("master_key", "not-a-fernet-key", "WPRAG_MASTER_KEY"),
+        ("operator_token", "", "WPRAG_OPERATOR_TOKEN"),
+        ("operator_token", "x" * 31, "WPRAG_OPERATOR_TOKEN"),
+    ],
+)
+def test_build_app_refuses_unusable_settings(
+    settings, stub_models, monkeypatch, setting, value, variable
+):
+    changed = settings.model_copy(update={setting: value})
+    monkeypatch.setattr(app_module, "get_settings", lambda: changed)
+    with pytest.raises(RuntimeError, match=variable) as refused:
+        app_module.build_app()
+    assert not value.strip() or value not in str(refused.value)
+
+
+async def test_only_one_api_process_can_start(settings, migrated_db, stub_models):
+    # Two apps stand in for two processes: each takes the lock on a connection of its own.
+    first, second = app_module.build_app(), app_module.build_app()
+    async with first.router.lifespan_context(first):
+        loaded = len(stub_models)
+        with pytest.raises(RuntimeError, match="Another API process"):
+            async with second.router.lifespan_context(second):
+                pass
+        assert len(stub_models) == loaded  # refused before loading the models
+    third = app_module.build_app()
+    async with third.router.lifespan_context(third):
+        pass
+
+
 def test_importing_the_app_needs_no_environment():
     subprocess.run([sys.executable, "-c", "import wprag.api.app"], env={}, check=True)
