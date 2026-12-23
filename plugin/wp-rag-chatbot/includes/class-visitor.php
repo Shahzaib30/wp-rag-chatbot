@@ -38,13 +38,14 @@ final class Visitor {
 	}
 
 	/**
-	 * Returns the visitor's id from the cookie, or null when there is no UUID in it.
+	 * Returns the visitor's id from the cookie, or null when there is no UUID in it. It is lower-cased: the
+	 * backend ignores case, so re-casing the cookie must not give fresh rate limits.
 	 */
 	public static function id(): ?string {
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only a UUID gets through.
 		$value = isset( $_COOKIE[ self::COOKIE ] ) ? wp_unslash( $_COOKIE[ self::COOKIE ] ) : null;
 
-		return is_string( $value ) && Passes::is_uuid( $value ) ? $value : null;
+		return is_string( $value ) && Passes::is_uuid( $value ) ? strtolower( $value ) : null;
 	}
 
 	/**
@@ -94,7 +95,7 @@ final class Visitor {
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Each part is validated by parse_ip().
 		$forwarded = (string) wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] );
 		foreach ( array_reverse( explode( ',', $forwarded ) ) as $entry ) {
-			$address = self::parse_ip( trim( $entry ) );
+			$address = self::parse_ip( self::without_port( trim( $entry ) ) );
 			if ( null === $address ) {
 				break;
 			}
@@ -107,10 +108,30 @@ final class Visitor {
 	}
 
 	/**
-	 * Returns a keyed hash of the address, so that the address itself is not stored.
+	 * Returns a keyed hash of the address, so that the address itself is not stored. An IPv6 address counts
+	 * by its /64, which one client usually has to itself.
 	 */
 	public static function ip_hash(): string {
-		return hash_hmac( 'sha256', self::ip(), wp_salt( 'nonce' ) );
+		$ip = self::ip();
+		if ( str_contains( $ip, ':' ) ) {
+			$ip = inet_ntop( substr( inet_pton( $ip ), 0, 8 ) . str_repeat( "\0", 8 ) );
+		}
+
+		return hash_hmac( 'sha256', $ip, wp_salt( 'nonce' ) );
+	}
+
+	/**
+	 * Takes the port, and the brackets around IPv6, off an X-Forwarded-For entry.
+	 *
+	 * @param string $entry One entry of the header.
+	 */
+	private static function without_port( string $entry ): string {
+		// Either [address] with or without a port, or address:port with no other colon.
+		if ( preg_match( '/\A\[([^\]]+)\](?::\d{1,5})?\z/', $entry, $matches ) || preg_match( '/\A([^:]+):\d{1,5}\z/', $entry, $matches ) ) {
+			return $matches[1];
+		}
+
+		return $entry;
 	}
 
 	/**

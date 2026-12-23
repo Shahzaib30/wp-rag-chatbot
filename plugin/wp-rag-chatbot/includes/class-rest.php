@@ -8,6 +8,7 @@
 namespace WPRAG;
 
 use WP_Error;
+use WP_HTTP_Response;
 use WP_REST_Request;
 use WP_REST_Response;
 use WP_REST_Server;
@@ -36,7 +37,10 @@ final class Rest {
 	 */
 	public static function register(): void {
 		add_action( 'rest_api_init', array( self::class, 'register_routes' ) );
+		add_filter( 'rest_pre_dispatch', array( self::class, 'refuse_wrappers' ), 10, 3 );
 		add_filter( 'rest_post_dispatch', array( self::class, 'add_headers' ), 10, 3 );
+		// Before 10, where core appends Vary: Origin to the header sent here.
+		add_filter( 'rest_pre_serve_request', array( self::class, 'send_headers' ), 5, 4 );
 		add_action( 'init', array( self::class, 'schedule_purge' ) );
 		add_action( self::PURGE_EVENT, array( Rate_Limiter::class, 'purge' ) );
 	}
@@ -75,6 +79,23 @@ final class Rest {
 	}
 
 	/**
+	 * Refuses _envelope and _jsonp on this namespace, before any callback runs. Both rewrite the response,
+	 * and neither is of use to the widget.
+	 *
+	 * @param mixed           $result  Null, unless something else has already answered.
+	 * @param WP_REST_Server  $server  The server.
+	 * @param WP_REST_Request $request The request.
+	 */
+	public static function refuse_wrappers( mixed $result, WP_REST_Server $server, WP_REST_Request $request ): mixed {
+		$query = $request->get_query_params();
+		if ( ! self::is_ours( $request ) || ( ! isset( $query['_envelope'] ) && ! isset( $query['_jsonp'] ) ) ) {
+			return $result;
+		}
+
+		return self::bad_request();
+	}
+
+	/**
 	 * Keeps every response of this namespace, errors included, out of caches.
 	 *
 	 * A page cache must never give one visitor's /session answer to another. For caches that ignore these
@@ -85,14 +106,13 @@ final class Rest {
 	 * @param WP_REST_Request  $request  The request.
 	 */
 	public static function add_headers( WP_REST_Response $response, WP_REST_Server $server, WP_REST_Request $request ): WP_REST_Response {
-		// Routes are matched without regard to case.
-		if ( 0 !== stripos( $request->get_route() . '/', '/' . self::REST_NAMESPACE . '/' ) ) {
+		if ( ! self::is_ours( $request ) ) {
 			return $response;
 		}
 
-		$response->header( 'Cache-Control', 'no-store, private' );
-		$response->header( 'Expires', 'Wed, 11 Jan 1984 05:00:00 GMT' );
-		$response->header( 'Vary', 'Cookie' );
+		foreach ( self::cache_headers() as $name => $value ) {
+			$response->header( $name, $value );
+		}
 
 		$data = $response->get_data();
 		if ( 429 === $response->get_status() && isset( $data['data']['retry_after'] ) ) {
@@ -100,6 +120,25 @@ final class Rest {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Sends the same headers as the response is served. An envelope is a new response: it carries the
+	 * headers of the one inside in its body, where no cache looks.
+	 *
+	 * @param bool             $served   Whether the request has been served.
+	 * @param WP_HTTP_Response $response The response being served.
+	 * @param WP_REST_Request  $request  The request.
+	 * @param WP_REST_Server   $server   The server.
+	 */
+	public static function send_headers( bool $served, WP_HTTP_Response $response, WP_REST_Request $request, WP_REST_Server $server ): bool {
+		if ( self::is_ours( $request ) ) {
+			foreach ( self::cache_headers() as $name => $value ) {
+				$server->send_header( $name, $value );
+			}
+		}
+
+		return $served;
 	}
 
 	/**
@@ -139,7 +178,7 @@ final class Rest {
 
 		$cid = self::conversation_id( (string) $request->get_body() );
 		if ( null === $cid ) {
-			return new WP_Error( 'wprag_bad_request', __( 'The request is not valid.', 'wp-rag-chatbot' ), array( 'status' => 400 ) );
+			return self::bad_request();
 		}
 
 		$ip_hash = Visitor::ip_hash();
@@ -160,6 +199,35 @@ final class Rest {
 			'cid'      => $cid,
 			'chat_url' => Options::backend_url() . '/v1/chat',
 		);
+	}
+
+	/**
+	 * Tells whether a request is for this namespace. Routes are matched without regard to case.
+	 *
+	 * @param WP_REST_Request $request The request.
+	 */
+	private static function is_ours( WP_REST_Request $request ): bool {
+		return 0 === stripos( $request->get_route() . '/', '/' . self::REST_NAMESPACE . '/' );
+	}
+
+	/**
+	 * The headers that keep a response out of caches.
+	 *
+	 * @return array<string, string>
+	 */
+	private static function cache_headers(): array {
+		return array(
+			'Cache-Control' => 'no-store, private',
+			'Expires'       => 'Wed, 11 Jan 1984 05:00:00 GMT',
+			'Vary'          => 'Cookie',
+		);
+	}
+
+	/**
+	 * The error for a request that is not as the widget makes it.
+	 */
+	private static function bad_request(): WP_Error {
+		return new WP_Error( 'wprag_bad_request', __( 'The request is not valid.', 'wp-rag-chatbot' ), array( 'status' => 400 ) );
 	}
 
 	/**

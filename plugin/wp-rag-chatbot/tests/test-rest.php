@@ -6,7 +6,7 @@
  */
 
 // The server and hooks are core's, and base64 is the pass format.
-// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
+// phpcs:disable WordPress.Security.NonceVerification.Recommended, WordPress.NamingConventions.PrefixAllGlobals, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
 
 use WPRAG\Options;
 use WPRAG\Passes;
@@ -21,6 +21,7 @@ class WPRAG_Rest_Test extends WPRAG_TestCase {
 
 	private array $server;
 	private array $cookie;
+	private array $query;
 
 	public function set_up() {
 		parent::set_up();
@@ -32,6 +33,7 @@ class WPRAG_Rest_Test extends WPRAG_TestCase {
 
 		$this->server           = $_SERVER;
 		$this->cookie           = $_COOKIE;
+		$this->query            = $_GET;
 		$_SERVER['REMOTE_ADDR'] = self::IP;
 		unset( $_COOKIE[ Visitor::COOKIE ] );
 		Visitor::write_cookies_with( static function (): void {} );
@@ -49,6 +51,7 @@ class WPRAG_Rest_Test extends WPRAG_TestCase {
 		$wp_rest_server = null;
 		$_SERVER        = $this->server;
 		$_COOKIE        = $this->cookie;
+		$_GET           = $this->query;
 		Visitor::write_cookies_with( null );
 		parent::tear_down();
 	}
@@ -168,12 +171,68 @@ class WPRAG_Rest_Test extends WPRAG_TestCase {
 		$this->assertSame( 'Cookie', $server->sent_headers['Vary'] );
 	}
 
+	public function test_envelope_and_jsonp_are_refused_and_still_not_cacheable() {
+		$server  = rest_get_server();
+		$written = 0;
+		Visitor::write_cookies_with(
+			static function () use ( &$written ): void {
+				++$written;
+			}
+		);
+
+		$arguments = array(
+			'_envelope' => '1',
+			'_jsonp'    => 'steal',
+		);
+		$routes    = array(
+			'/wprag/v1/session' => 'GET',
+			'/wprag/v1/pass'    => 'POST',
+		);
+		foreach ( $arguments as $argument => $value ) {
+			foreach ( $routes as $route => $method ) {
+				$_GET                      = array( $argument => $value );
+				$_SERVER['REQUEST_METHOD'] = $method;
+				$server->sent_headers      = array();
+				$server->serve_request( $route );
+
+				$this->assertSame( 'no-store, private', $server->sent_headers['Cache-Control'] ?? null );
+				$this->assertSame( 'Cookie', $server->sent_headers['Vary'] ?? null );
+				$this->assertArrayHasKey( 'Expires', $server->sent_headers );
+				$this->assertStringContainsString( 'wprag_bad_request', $server->sent_body );
+				$this->assertStringContainsString( '400', '_envelope' === $argument ? $server->sent_body : (string) $server->status );
+				$this->assertStringNotContainsString( 'nonce', $server->sent_body );
+			}
+		}
+
+		$this->assertSame( 0, $written );
+		$this->assertSame( 0, $this->counted() );
+	}
+
+	public function test_addresses_in_one_ipv6_64_share_the_limits() {
+		$this->options( array( 'rate_ip_minute' => 2 ) );
+
+		foreach ( array( '2001:db8:1:2::1', '2001:db8:1:2:ffff:ffff:ffff:ffff' ) as $address ) {
+			$_SERVER['REMOTE_ADDR'] = $address;
+			$this->assertSame( 200, $this->pass( $this->open() )->get_status() );
+		}
+		$this->assert_error( 'wprag_rate_limited', 429, $this->pass( $this->open() ) );
+
+		$_SERVER['REMOTE_ADDR'] = '2001:db8:1:3::1';
+		$this->assertSame( 200, $this->pass( $this->open() )->get_status() );
+	}
+
 	public function test_other_namespaces_are_left_alone() {
 		$request  = new WP_REST_Request( 'GET', '/wp/v2/types' );
 		$response = apply_filters( 'rest_post_dispatch', rest_get_server()->dispatch( $request ), rest_get_server(), $request );
 
 		$this->assertArrayNotHasKey( 'Cache-Control', $response->get_headers() );
 		$this->assertArrayNotHasKey( 'Vary', $response->get_headers() );
+
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$_GET                      = array( '_envelope' => '1' );
+		rest_get_server()->serve_request( '/wp/v2/types' );
+		$this->assertArrayNotHasKey( 'Cache-Control', rest_get_server()->sent_headers );
+		$this->assertStringNotContainsString( 'wprag_bad_request', rest_get_server()->sent_body );
 	}
 
 	public function test_pass_needs_cookie_and_matching_nonce() {

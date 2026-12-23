@@ -123,6 +123,37 @@ class WPRAG_Visitor_Test extends WPRAG_TestCase {
 		$this->assertSame( $forwarded, $this->peer( '::ffff:10.0.0.1', $forwarded, array( '10.0.0.0/8' ) ) );
 	}
 
+	public function test_a_port_on_a_forwarded_address_is_stripped() {
+		$proxies = array( '10.0.0.0/8' );
+
+		$this->assertSame( '198.51.100.7', $this->peer( '10.0.0.1', '198.51.100.7:51234', $proxies ) );
+		$this->assertSame( '2001:db8::1', $this->peer( '10.0.0.1', '[2001:db8::1]:443', $proxies ) );
+		$this->assertSame( '2001:db8::1', $this->peer( '10.0.0.1', '[2001:db8::1]', $proxies ) );
+		$this->assertSame( '198.51.100.7', $this->peer( '10.0.0.1', '198.51.100.7, 10.0.0.2:80', $proxies ) );
+		$this->assertSame( '10.0.0.1', $this->peer( '10.0.0.1', '198.51.100.7:abc', $proxies ) );
+	}
+
+	public function test_ip_hash_takes_an_ipv6_address_by_its_64() {
+		$hash = function ( string $address ): string {
+			$this->peer( $address );
+			return Visitor::ip_hash();
+		};
+
+		$this->assertSame( $hash( '2001:db8:1:2::1' ), $hash( '2001:DB8:1:2:ffff:ffff:ffff:ffff' ) );
+		$this->assertNotSame( $hash( '2001:db8:1:2::1' ), $hash( '2001:db8:1:3::1' ) );
+		$this->assertSame( $hash( '203.0.113.5' ), $hash( '::ffff:203.0.113.5' ) );
+		$this->assertNotSame( $hash( '::ffff:203.0.113.5' ), $hash( '::ffff:203.0.113.6' ) );
+	}
+
+	public function test_the_case_of_the_cookie_does_not_make_a_new_visitor() {
+		$id                         = 'abcdef01-2345-4678-9abc-def012345678';
+		$_COOKIE[ Visitor::COOKIE ] = strtoupper( $id );
+
+		$this->assertSame( $id, Visitor::id() );
+		$this->assertSame( $id, Visitor::ensure() );
+		$this->assertSame( array(), $this->written );
+	}
+
 	public function test_an_unusable_peer_address_is_unknown() {
 		$this->assertSame( 'unknown', $this->peer( 'garbage', '198.51.100.1', array( '0.0.0.0/0' ) ) );
 		unset( $_SERVER['REMOTE_ADDR'] );
