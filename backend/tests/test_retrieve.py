@@ -86,13 +86,44 @@ async def test_each_method_is_limited(indexed_site):
     assert {h.url for h in hits} == {"https://shop.test/hours", "https://shop.test/returns"}
 
 
-async def test_only_indexed_documents_are_searched(indexed_site, fake_embedder):
+async def test_page_whose_reindex_failed_is_still_found(indexed_site, fake_embedder):
+    # The worker marks such a page failed and keeps its chunks, so that it stays answerable.
     async with tenant_session(indexed_site.id) as s:
         await s.execute(
             update(Document).where(Document.external_id == "returns").values(status="failed")
         )
     hits = await find(indexed_site, "RMA-7731", fake_embedder)
-    assert hits and all(h.url != "https://shop.test/returns" for h in hits)
+    assert hits[0].url == "https://shop.test/returns"
+
+
+async def test_vector_search_skips_chunks_of_another_model(indexed_site, fake_embedder):
+    async with tenant_session(indexed_site.id) as s:
+        returns = select(Document.id).where(Document.external_id == "returns")
+        await s.execute(
+            update(Chunk)
+            .where(Chunk.document_id.in_(returns))
+            .values(embedding_model="another-model")
+        )
+    hits = await find(indexed_site, "opening hours", fake_embedder)
+    assert len(hits) == 5 and all(h.url != "https://shop.test/returns" for h in hits)
+    # Words do not depend on the model.
+    hits = await find(indexed_site, "RMA-7731", fake_embedder)
+    assert "https://shop.test/returns" in [h.url for h in hits]
+
+
+async def test_given_query_embedding_is_used_without_calling_the_embedder(indexed_site):
+    vector = await FakeEmbedder().embed_query("The store is open Monday to Friday")
+    embedder = FakeEmbedder()
+    hits = await find(indexed_site, "zzz", embedder, query_embedding=vector)
+    assert hits[0].url == "https://shop.test/hours"
+    assert embedder.calls == 0
+
+
+async def test_given_query_embedding_is_filtered_by_the_embedders_model(indexed_site):
+    embedder = FakeEmbedder()
+    embedder.name = "another-model"
+    vector = await embedder.embed_query("opening hours")
+    assert await find(indexed_site, "zzz", embedder, query_embedding=vector) == []
 
 
 async def test_search_never_crosses_sites(two_indexed_sites, fake_embedder):

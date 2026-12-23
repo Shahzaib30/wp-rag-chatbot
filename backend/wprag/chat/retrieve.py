@@ -11,11 +11,11 @@ from wprag.ml.embedder import Embedder
 from wprag.ml.reranker import Reranker
 from wprag.models import Site
 
-# Every chunk of the site is compared, so the order is exact.
+# Every chunk of the site is compared, so the order is exact. Vectors from another model cannot be
+# compared with the question's.
 _BY_VECTOR = text("""
     SELECT c.id FROM chunks c
-    JOIN documents d ON d.id = c.document_id AND d.site_id = c.site_id
-    WHERE c.site_id = :site AND d.status = 'indexed'
+    WHERE c.site_id = :site AND c.embedding_model = :model
     ORDER BY c.embedding <=> CAST(:embedding AS vector(1024)), c.id
     LIMIT :limit
 """)
@@ -28,9 +28,8 @@ _BY_KEYWORD = text("""
             replace(plainto_tsquery(CAST(:cfg AS regconfig), :question)::text, '&', '|'), ''
         )::tsquery AS tsq
     )
-    SELECT c.id FROM q, chunks c
-    JOIN documents d ON d.id = c.document_id AND d.site_id = c.site_id
-    WHERE c.site_id = :site AND d.status = 'indexed' AND q.tsq IS NOT NULL AND c.tsv @@ q.tsq
+    SELECT c.id FROM chunks c, q
+    WHERE c.site_id = :site AND q.tsq IS NOT NULL AND c.tsv @@ q.tsq
     ORDER BY ts_rank_cd(c.tsv, q.tsq) DESC, c.id
     LIMIT :limit
 """)
@@ -64,14 +63,31 @@ def rrf(rankings: list[list[UUID]], k: int = 60) -> list[UUID]:
 
 
 async def search(
-    session: AsyncSession, site: Site, question: str, embedder: Embedder, per_method: int = 30
+    session: AsyncSession,
+    site: Site,
+    question: str,
+    embedder: Embedder,
+    per_method: int = 30,
+    *,
+    query_embedding: list[float] | None = None,
 ) -> list[Passage]:
-    """The site's passages nearest the question in meaning or sharing its words, fused, unscored."""
+    """The site's passages nearest the question in meaning or sharing its words, fused, unscored.
+
+    A caller can pass the question's embedding, made by `embedder`, so that no database session is
+    held while the model runs.
+    """
     # PostgreSQL cannot take a NUL.
     question = question.replace("\x00", "")
-    embedding = await embedder.embed_query(question)
+    if query_embedding is None:
+        query_embedding = await embedder.embed_query(question)
     by_vector = await session.scalars(
-        _BY_VECTOR, {"site": site.id, "embedding": str(embedding), "limit": per_method}
+        _BY_VECTOR,
+        {
+            "site": site.id,
+            "model": embedder.name,
+            "embedding": str(query_embedding),
+            "limit": per_method,
+        },
     )
     by_keyword = await session.scalars(
         _BY_KEYWORD,
