@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select, update
 
+from wprag.chat import retrieve
 from wprag.chat.retrieve import Passage, rerank, rrf, search
 from wprag.db import tenant_session
 from wprag.ml.embedder import FakeEmbedder
@@ -132,11 +133,24 @@ async def test_search_never_crosses_sites(two_indexed_sites, fake_embedder):
     assert hits and all(h.url.startswith("https://a.test") for h in hits)
 
 
-async def test_search_filters_on_the_site_as_well_as_the_session(two_indexed_sites, fake_embedder):
+async def test_each_ranking_filters_on_the_site_as_well_as_the_session(
+    two_indexed_sites, fake_embedder, monkeypatch
+):
     a, b = two_indexed_sites
-    # Row-level security alone would return b's pages here.
+    seen = []
+
+    def record(rankings):
+        seen.append(rankings)
+        return rrf(rankings)
+
+    monkeypatch.setattr(retrieve, "rrf", record)
+    # Row-level security alone would let both queries rank b's pages for a.
     async with tenant_session(b.id) as s:
+        assert await search(s, b, "shipping", fake_embedder)
         assert await search(s, a, "shipping", fake_embedder) == []
+    by_vector, by_keyword = seen[0]
+    assert by_vector and by_keyword
+    assert seen[1] == [[], []]
 
 
 async def test_question_with_tsquery_syntax_does_not_error(indexed_site, fake_embedder):

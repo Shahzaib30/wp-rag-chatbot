@@ -162,7 +162,8 @@ TABLES = (
 # The owner must be a superuser or have BYPASSRLS, because row-level security is forced. Without
 # either the queue would look empty for ever, so the function refuses instead.
 # A job left running for 10 minutes is taken to be abandoned. A page's jobs run in id order:
-# none is claimed while an older one is running or still to be retried.
+# none is claimed while an older one is running or still to be retried. Apart from that, deletes go
+# first: a removed page must not stay answerable because some site is indexing thousands of pages.
 CLAIM_INGEST_JOB = """
 CREATE FUNCTION claim_ingest_job() RETURNS TABLE (id bigint, site_id uuid)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -190,7 +191,7 @@ BEGIN
             WHERE older.site_id = due.site_id AND older.external_id = due.external_id
                 AND older.id < due.id AND older.status IN ('queued', 'running')
         )
-        ORDER BY due.id
+        ORDER BY (due.action <> 'delete'), due.id
         FOR UPDATE SKIP LOCKED
         LIMIT 1
     )

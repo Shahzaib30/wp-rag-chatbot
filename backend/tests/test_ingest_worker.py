@@ -299,6 +299,56 @@ async def test_a_newer_job_waits_for_an_older_one(client, site_with_key):
     assert await claim() is None
 
 
+async def test_a_delete_goes_before_the_upserts_of_other_pages(
+    client, site_with_key, other_site_with_key
+):
+    # One site's bulk index must not keep another site's unpublished page answerable.
+    (a, key), (b, other_key) = site_with_key, other_site_with_key
+    for start in (0, 15):
+        await ingest(client, key, *(doc(i) for i in range(start, start + 15)))
+    await ingest(client, other_key, {"id": "1", "action": "delete"})
+    [delete] = await jobs(b)
+    assert await claim() == delete.id
+    assert await claim() == (await jobs(a))[0].id
+
+
+async def test_a_delete_waits_for_the_older_upsert_of_its_page(client, site_with_key):
+    site, key = site_with_key
+    await ingest(client, key, doc(1), doc(2), {"id": "2", "action": "delete"})
+    first, upsert, delete = [j.id for j in await jobs(site)]
+    # Overtaking it would leave the page indexed.
+    assert [await claim(), await claim(), await claim()] == [first, upsert, None]
+    await set_jobs(site, status="done")
+    async with tenant_session(site.id) as s:
+        await s.execute(update(IngestJob).where(IngestJob.id == delete).values(status="queued"))
+    assert await claim() == delete
+
+
+async def test_sites_with_the_same_page_id_do_not_touch_each_other(
+    client, site_with_key, other_site_with_key, drain_jobs
+):
+    (a, key), (b, other_key) = site_with_key, other_site_with_key
+    theirs = {"url": "https://other.test/p1", "title": "Theirs"}
+    await ingest(client, key, doc(1, html="<p>ours</p>"))
+    await ingest(client, other_key, doc(1, html="<p>theirs</p>", **theirs))
+    await drain_jobs()
+
+    async def indexed(site):
+        titles = [d.title for d in await documents(site)]
+        return titles, [c.text for c in await chunks(site)]
+
+    assert await indexed(a) == (["T1"], ["ours"])
+    assert await indexed(b) == (["Theirs"], ["theirs"])
+    await ingest(client, key, doc(1, html="<p>ours, changed</p>"))
+    await drain_jobs()
+    assert await indexed(a) == (["T1"], ["ours, changed"])
+    assert await indexed(b) == (["Theirs"], ["theirs"])
+    await ingest(client, key, {"id": "1", "action": "delete"})
+    await drain_jobs()
+    assert await indexed(a) == ([], [])
+    assert await indexed(b) == (["Theirs"], ["theirs"])
+
+
 async def test_stale_running_job_is_reclaimed(client, site_with_key, drain_jobs):
     site, key = site_with_key
     await ingest(client, key, doc(1))

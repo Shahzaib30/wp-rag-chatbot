@@ -180,7 +180,7 @@ async def test_claim_ingest_job_takes_the_oldest_due_job_once(make_site):
         run_after=datetime(2999, 1, 1, tzinfo=UTC),
     )
     first = IngestJob(site_id=b.id, external_id="1", action="upsert", payload={})
-    second = IngestJob(site_id=a.id, external_id="2", action="delete", payload={})
+    second = IngestJob(site_id=a.id, external_id="2", action="upsert", payload={})
     for job in (later, first, second):
         async with tenant_session(job.site_id) as s:
             s.add(job)
