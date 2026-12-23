@@ -130,9 +130,11 @@ final class Client {
 
 	/**
 	 * Deletes the site's pages, queued jobs and conversations.
+	 *
+	 * @param int $timeout In seconds.
 	 */
-	public function delete_site_data(): array|\WP_Error {
-		return $this->request( 'DELETE', '/v1/site-data' );
+	public function delete_site_data( int $timeout = self::TIMEOUT ): array|\WP_Error {
+		return $this->request( 'DELETE', '/v1/site-data', null, $timeout );
 	}
 
 	/**

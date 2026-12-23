@@ -237,6 +237,13 @@ class WPRAG_Leads_Test extends WPRAG_TestCase {
 		$this->assertStringNotContainsString( Visitor::ip_hash(), $all );
 	}
 
+	public function test_the_address_is_in_no_url_shaped_field() {
+		$post = get_post( $this->lead() );
+
+		$this->assertTrue( wp_is_uuid( $post->post_name ) );
+		$this->assertStringNotContainsString( 'anna', $post->guid );
+	}
+
 	public function test_wrong_fields_are_named() {
 		$nonce = $this->open();
 		$cases = array(

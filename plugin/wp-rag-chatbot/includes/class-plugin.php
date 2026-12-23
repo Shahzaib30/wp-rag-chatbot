@@ -25,5 +25,20 @@ final class Plugin {
 		Widget::register();
 		Post_Watcher::register();
 		Indexer::register();
+		Privacy::register();
+		register_deactivation_hook( WPRAG_FILE, array( self::class, 'deactivate' ) );
+	}
+
+	/**
+	 * Clears the cron events, on every site when the plugin is deactivated for the network.
+	 *
+	 * @param bool $network_wide Whether it is.
+	 */
+	public static function deactivate( $network_wide ): void {
+		if ( $network_wide ) {
+			Uninstaller::for_each_site( array( Uninstaller::class, 'clear_events' ) );
+		} else {
+			Uninstaller::clear_events();
+		}
 	}
 }

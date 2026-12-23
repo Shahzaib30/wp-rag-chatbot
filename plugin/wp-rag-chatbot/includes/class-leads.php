@@ -174,6 +174,8 @@ final class Leads {
 					'post_status' => 'private',
 					'post_author' => 0,
 					'post_title'  => $lead['email'],
+					// Else the slug would be made from the title, and hold the address.
+					'post_name'   => wp_generate_uuid4(),
 					'meta_input'  => $meta,
 				)
 			),
