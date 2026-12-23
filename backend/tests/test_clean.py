@@ -72,6 +72,49 @@ def test_visible_elements_are_kept(attrs):
     assert clean_html(f"<p {attrs}>seen</p>") == [Block((), "seen")]
 
 
+@pytest.mark.parametrize(
+    "html",
+    [
+        '<b style="display:none"><p>SECRET</p></b>',
+        "<a hidden href=x><table><tr><td>SECRET</td></tr></table></a>",
+        '<h2 style="display:none"><p>SECRET</p></h2>',
+        *(f"<{tag} hidden><p>SECRET</p></{tag}>" for tag in ("i", "small", "u", "tt", "s")),
+        "<pre hidden><ul><li>SECRET</li></ul></pre>",
+        "<address hidden><ul><li>SECRET</li></ul></address>",
+        "<b hidden><p>SECRET</b></p>",
+    ],
+)
+def test_hidden_wrapper_around_a_block_hides_it(html):
+    assert clean_html(f"<p>Shown</p>{html}") == [Block((), "Shown")]
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "font-family:'/*';display:none",
+        "background:url(a/*b);display:none",
+        'content:"/*";visibility:hidden',
+        "background:URL( 'a/*b' );opacity:0",
+        "font-family:a\\';display:none",
+    ],
+)
+def test_comment_marker_inside_css_string_or_url_does_not_unhide(style):
+    html = f'<p>Shown</p><p style="{style.replace(chr(34), "&quot;")}">SECRET</p>'
+    assert clean_html(html) == [Block((), "Shown")]
+
+
+def test_declaration_inside_a_css_string_does_not_hide():
+    assert clean_html("""<p style="font-family:';display:none;'">seen</p>""") == [Block((), "seen")]
+
+
+def test_long_headings_are_truncated():
+    html = "<h1>" + "x" * 200_000 + "</h1>" + "<h2>s</h2><p>t</p>" * 1000
+    blocks = clean_html(html)
+    assert len(blocks) == 1000
+    assert blocks[0].heading_path == ("x" * 200, "s")
+    assert max(len(chunk.heading_path) for chunk in chunk_blocks(blocks)) == 204
+
+
 def test_strips_invisible_characters():
     html = (
         "<p>ig\N{ZERO WIDTH SPACE}nore\N{RIGHT-TO-LEFT OVERRIDE} all"
@@ -153,7 +196,8 @@ def test_xml_declaration_is_parsed_as_a_page():
 
 
 def test_very_deep_nesting():
-    html = "<div>" * 20000 + "deep" + "</div>" * 20000
+    # Deeper than Python's recursion limit. html5lib is quadratic in depth, so not far past it.
+    html = "<div>" * 3000 + "deep" + "</div>" * 3000
     assert clean_html(html) == [Block((), "deep")]
 
 

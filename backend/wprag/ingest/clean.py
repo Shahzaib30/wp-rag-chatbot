@@ -32,11 +32,19 @@ _BREAKING = (
         "th thead tr ul".split()
     )
 )
-# An unterminated comment runs to the end; matching it that way also keeps the scan linear.
-_CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|$)", re.DOTALL)
+# Comments, strings and url(...) are read in one pass, as a browser reads them, so "/*" inside a
+# string or URL does not start a comment. Unterminated ones run to where CSS would end them, and
+# the possessive quantifiers keep the scan linear.
+_CSS_TOKEN = re.compile(
+    r"""(?P<comment>/\*.*?(?:\*/|$))
+    |(?P<escape>\\.)
+    |(?P<quoted>"(?:\\.|[^"\\\n])*+"?|'(?:\\.|[^'\\\n])*+'?|url\(\s*+(?!["'\s])(?:\\.|[^)\\])*+\)?)""",
+    re.IGNORECASE | re.DOTALL | re.VERBOSE,
+)
 _CSS_ZERO = re.compile(r"[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z%]+)?")
 _SURROGATE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
 _NON_ASCII = re.compile(r"[^\x00-\x7f]")
+_MAX_HEADING = 200  # characters; every block and chunk under a heading carries a copy of it
 
 
 @dataclass
@@ -53,8 +61,9 @@ class _End:
 def clean_html(html: str) -> list[Block]:
     """Return the visible text of each heading section, in document order."""
     # Lone surrogates can arrive through JSON and would crash the parser.
-    # Passing a stream stops BeautifulSoup warning that a bare URL "looks like a locator".
-    soup = BeautifulSoup(io.StringIO(_SURROGATE.sub("", html)), "lxml")
+    # html5lib builds the same tree as a browser, so content stays inside the hidden element that
+    # wraps it. Passing a stream stops BeautifulSoup warning that a bare URL "looks like a locator".
+    soup = BeautifulSoup(io.StringIO(_SURROGATE.sub("", html)), "html5lib")
     blocks: list[Block] = []
     headings: list[tuple[int, str]] = []
     body: list[str] = []
@@ -74,7 +83,7 @@ def clean_html(html: str) -> list[Block]:
         parts = body if title is None else title
         if isinstance(node, _End):
             if title is not None and _HEADINGS.get(node.name) == title_level:
-                text = _normalize("".join(title))
+                text = _normalize("".join(title))[:_MAX_HEADING]
                 while headings and headings[-1][0] >= title_level:
                     headings.pop()
                 if text:
@@ -101,7 +110,7 @@ def clean_html(html: str) -> list[Block]:
 def _is_hidden(tag: Tag) -> bool:
     if tag.has_attr("hidden") or str(tag.get("aria-hidden", "")).strip().lower() == "true":
         return True
-    style = _CSS_COMMENT.sub("", str(tag.get("style", ""))).lower()
+    style = _CSS_TOKEN.sub(_simplify_css, str(tag.get("style", ""))).lower()
     for declaration in style.split(";"):
         name, _, value = declaration.partition(":")
         name, value = name.strip(), value.partition("!")[0].strip()
@@ -110,6 +119,13 @@ def _is_hidden(tag: Tag) -> bool:
         if name in ("font-size", "opacity") and _CSS_ZERO.fullmatch(value):
             return True
     return False
+
+
+def _simplify_css(match: re.Match) -> str:
+    """Drop comments and blank out strings, so their contents cannot read as declarations."""
+    if match["comment"] is not None:
+        return ""
+    return "_" if match["quoted"] is not None else match[0]
 
 
 def _normalize(text: str) -> str:

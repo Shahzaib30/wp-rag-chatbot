@@ -48,6 +48,22 @@ def test_single_unbroken_2000_character_word():
     assert chunk_blocks([Block((), "a" * 2000)]) == [Chunk(0, "", "a" * 2000)]
 
 
+def test_unspaced_text_is_capped_without_loss():
+    source = "".join(chr(0x4E00 + i) for i in range(5000))
+    chunks = chunk_blocks([Block((), source)])
+    assert len(chunks) >= 2
+    assert all(len(c.text) <= 4000 for c in chunks)
+    assert "".join(c.text for c in chunks) == source
+    assert [c.ordinal for c in chunks] == list(range(len(chunks)))
+
+
+def test_character_cap_splits_on_whitespace():
+    source = " ".join(f"{i:03d}" + "a" * 96 for i in range(100))  # 100 long words
+    chunks = chunk_blocks([Block((), source)])
+    assert all(len(c.text) <= 4000 for c in chunks)
+    assert " ".join(c.text for c in chunks) == source
+
+
 def test_no_blocks():
     assert chunk_blocks([]) == []
 
