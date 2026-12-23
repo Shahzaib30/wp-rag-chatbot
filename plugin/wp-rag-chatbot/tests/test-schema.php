@@ -5,12 +5,10 @@
 
 class WPRAG_Schema_Test extends WPRAG_TestCase {
 
-	private const TABLES = array( 'queue', 'rate', 'erasures' );
-
 	public function test_install_creates_three_tables() {
 		\WPRAG\Schema::install();
 
-		foreach ( self::TABLES as $name ) {
+		foreach ( \WPRAG\Schema::TABLES as $name ) {
 			$this->assertTrue( $this->table_exists( \WPRAG\Schema::table( $name ) ), $name );
 		}
 		$this->assertSame( \WPRAG\Schema::DB_VERSION, (int) get_option( 'wprag_db_version' ) );
@@ -37,7 +35,7 @@ class WPRAG_Schema_Test extends WPRAG_TestCase {
 		$this->assertSame( array( 'conversation_id' ), $this->index_columns( 'erasures', 'PRIMARY' ) );
 
 		global $wpdb;
-		foreach ( self::TABLES as $name ) {
+		foreach ( \WPRAG\Schema::TABLES as $name ) {
 			$status = $wpdb->get_row( $wpdb->prepare( 'SHOW TABLE STATUS LIKE %s', $wpdb->esc_like( \WPRAG\Schema::table( $name ) ) ) );
 			$this->assertSame( 'InnoDB', $status->Engine, $name ); // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
 		}
@@ -49,7 +47,7 @@ class WPRAG_Schema_Test extends WPRAG_TestCase {
 
 		\WPRAG\Schema::maybe_upgrade();
 
-		foreach ( self::TABLES as $name ) {
+		foreach ( \WPRAG\Schema::TABLES as $name ) {
 			$this->assertTrue( $this->table_exists( \WPRAG\Schema::table( $name ) ), $name );
 		}
 		$this->assertSame( \WPRAG\Schema::DB_VERSION, (int) get_option( 'wprag_db_version' ) );
@@ -92,10 +90,30 @@ class WPRAG_Schema_Test extends WPRAG_TestCase {
 
 		\WPRAG\Schema::drop();
 
-		foreach ( self::TABLES as $name ) {
+		foreach ( \WPRAG\Schema::TABLES as $name ) {
 			$this->assertFalse( $this->table_exists( \WPRAG\Schema::table( $name ) ), $name );
 		}
 		$this->assertFalse( get_option( 'wprag_db_version' ) );
+	}
+
+	public function test_failed_table_creation_leaves_the_version_unset_and_is_retried() {
+		\WPRAG\Schema::drop();
+		$fail_rate = static function ( string $query ): string {
+			$creates_rate = str_starts_with( ltrim( $query ), 'CREATE TABLE' ) && str_contains( $query, 'wprag_rate' );
+			return $creates_rate ? 'SELECT 1' : $query;
+		};
+		add_filter( 'query', $fail_rate );
+
+		\WPRAG\Schema::install();
+
+		$this->assertFalse( $this->table_exists( \WPRAG\Schema::table( 'rate' ) ) );
+		$this->assertFalse( get_option( 'wprag_db_version' ) );
+
+		remove_filter( 'query', $fail_rate );
+		\WPRAG\Schema::maybe_upgrade();
+
+		$this->assertTrue( $this->table_exists( \WPRAG\Schema::table( 'rate' ) ) );
+		$this->assertSame( \WPRAG\Schema::DB_VERSION, (int) get_option( 'wprag_db_version' ) );
 	}
 
 	public function test_boot_and_activation_hooks_are_registered() {

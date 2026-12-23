@@ -1,7 +1,7 @@
 # Plugin development
 
 The plugin is in `wp-rag-chatbot/`. This directory holds the tooling around it.
-PHP runs only inside the [wp-env](https://www.npmjs.com/package/@wordpress/env) containers, so you need Node, npm and Docker.
+PHP runs only inside the [wp-env](https://www.npmjs.com/package/@wordpress/env) containers, so you need Node 22 or later, npm and Docker.
 
 ## Set up
 

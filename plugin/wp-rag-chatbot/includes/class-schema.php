@@ -21,7 +21,7 @@ final class Schema {
 
 	private const VERSION_OPTION = 'wprag_db_version';
 
-	private const TABLES = array( 'queue', 'rate', 'erasures' );
+	public const TABLES = array( 'queue', 'rate', 'erasures' );
 
 	/**
 	 * Returns a table's name with the site's prefix.
@@ -84,7 +84,12 @@ final class Schema {
 			) {$options};"
 		);
 
-		update_option( self::VERSION_OPTION, self::DB_VERSION );
+		// Record the version only for a complete install, so that maybe_upgrade() retries a failed one.
+		if ( self::tables_exist() ) {
+			update_option( self::VERSION_OPTION, self::DB_VERSION );
+		} else {
+			delete_option( self::VERSION_OPTION );
+		}
 	}
 
 	/**
@@ -99,5 +104,22 @@ final class Schema {
 		}
 
 		delete_option( self::VERSION_OPTION );
+	}
+
+	/**
+	 * Whether every table of the current site is there.
+	 */
+	private static function tables_exist(): bool {
+		global $wpdb;
+
+		foreach ( self::TABLES as $name ) {
+			$table = self::table( $name );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- A cached answer could be stale.
+			if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) ) !== $table ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 }

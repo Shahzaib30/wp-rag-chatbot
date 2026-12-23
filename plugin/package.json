@@ -1,6 +1,9 @@
 {
   "name": "wp-rag-chatbot-tooling",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "env:start": "wp-env start",
     "composer": "wp-env run tests-cli --env-cwd=wp-content/plugins/wp-rag-chatbot -- composer",
