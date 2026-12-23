@@ -1,0 +1,17 @@
+# Throwaway PostgreSQL for the tests. The passwords are for this local database only.
+name: wprag-test
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: wprag_test
+      POSTGRES_USER: wprag_owner
+      POSTGRES_PASSWORD: wprag_owner_local
+    ports:
+      - "127.0.0.1:54329:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "wprag_owner", "-d", "wprag_test"]
+      interval: 1s
+      retries: 30
