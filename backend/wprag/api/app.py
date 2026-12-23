@@ -8,10 +8,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 
-from wprag.api import admin, health, ingest, site
+from wprag.api import admin, chat, health, ingest, site
 from wprag.config import Settings
 from wprag.db import dispose_engine
 from wprag.errors import ApiError, error_response
+from wprag.limits import ChatSlots
 from wprag.security.masking import MaskingFilter
 
 logger = logging.getLogger("wprag.api")
@@ -76,7 +77,9 @@ class AccessLog:
             frames = "".join(traceback.format_tb(error.__traceback__))
             logger.error("unhandled %s\n%s", type(error).__name__, frames)
             if status is None:
-                response = error_response("internal_error", "Something went wrong")
+                response = error_response(
+                    "internal_error", "Something went wrong", headers=state.get("cors_headers")
+                )
                 await response(scope, receive, record_status)
         finally:
             # Escaped, so a newline in the path cannot start a forged log line.
@@ -87,7 +90,9 @@ class AccessLog:
 
 
 async def _api_error(request: Request, error: ApiError):
-    return error_response(error.code, error.message)
+    # Set by the chat endpoint once the origin is accepted, so that the widget can read the error.
+    headers = getattr(request.state, "cors_headers", None)
+    return error_response(error.code, error.message, headers=headers)
 
 
 async def _validation_error(request: Request, error: RequestValidationError):
@@ -116,10 +121,11 @@ def create_app(settings: Settings, embedder=None, reranker=None, chat_model=None
     app.state.embedder = embedder
     app.state.reranker = reranker
     app.state.chat_model = chat_model
+    app.state.chat_slots = ChatSlots()
     app.add_middleware(AccessLog)
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(HTTPException, _http_error)
-    for module in (health, site, admin, ingest):
+    for module in (health, site, admin, ingest, chat):
         app.include_router(module.router)
     return app

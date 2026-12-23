@@ -1,6 +1,9 @@
 import asyncio
+import json
 import os
+import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from alembic import command
@@ -15,9 +18,12 @@ from wprag.api.app import create_app
 from wprag.config import Settings, get_settings
 from wprag.db import dispose_engine, system_session, tenant_session
 from wprag.ingest.worker import run_one_job
+from wprag.llm.provider import FakeChatModel
 from wprag.ml.embedder import FakeEmbedder
 from wprag.ml.reranker import FakeReranker
 from wprag.models import EMBEDDING_DIMENSIONS, Base, Chunk, Document, Site
+from wprag.security.keys import derive_pass_key, parse_api_key
+from wprag.security.passes import PassClaims, sign_pass
 
 BACKEND = Path(__file__).resolve().parents[1]
 DB_AT = "127.0.0.1:54329/wprag_test"
@@ -241,6 +247,47 @@ def indexed_document(clean_db):
         return document
 
     return _indexed_document
+
+
+@pytest.fixture
+async def indexed_site_with_key(indexed_site) -> tuple[Site, str]:
+    return indexed_site, await issue_key(indexed_site.id)
+
+
+@pytest.fixture
+def fake_model() -> FakeChatModel:
+    """Answers from the shipping page. Tests may replace its script and delay."""
+    return FakeChatModel(["Orders to the EU ", "arrive in 3-5 days [1]."])
+
+
+@pytest.fixture
+def chat_client(app, client, fake_model) -> AsyncClient:
+    app.state.chat_model = fake_model
+    return client
+
+
+@pytest.fixture
+def make_pass():
+    """Signs a pass as WordPress does, for a new visitor and conversation unless given."""
+
+    def _make_pass(site: Site, key: str, **claim_overrides) -> str:
+        kid, secret = parse_api_key(key)
+        now = int(time.time())
+        claims = {"kid": kid, "jti": uuid4(), "vid": uuid4(), "cid": uuid4()}
+        claims |= {"iat": now, "exp": now + 60, **claim_overrides}
+        return sign_pass(PassClaims(**claims), derive_pass_key(secret))
+
+    return _make_pass
+
+
+def read_events(response) -> list[tuple[str, dict]]:
+    """The events of a finished stream, without heartbeats."""
+    events = []
+    for block in response.text.split("\n\n"):
+        if block.startswith("event: "):
+            name, data = block.split("\n")
+            events.append((name.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+    return events
 
 
 @pytest.fixture
