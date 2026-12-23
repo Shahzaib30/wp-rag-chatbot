@@ -1,12 +1,14 @@
 """Operator endpoints, and the site management they share with the CLI."""
 
 import re
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Response
+from fastapi import APIRouter, Depends, Path, Query, Response
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -15,11 +17,12 @@ from pydantic import (
 )
 from sqlalchemy import func, select
 
+from wprag.api.conversations import ConversationId, read_conversation
 from wprag.auth import require_operator
 from wprag.config import get_settings
-from wprag.db import system_session
+from wprag.db import system_session, tenant_session
 from wprag.errors import ApiError
-from wprag.models import ApiKey, Site
+from wprag.models import ApiKey, Conversation, Message, Site, UsageDaily
 from wprag.security.keys import (
     derive_pass_key,
     encrypt,
@@ -30,6 +33,8 @@ from wprag.security.keys import (
 
 MAX_ACTIVE_KEYS = 2
 INT_MAX = 2**31 - 1
+USAGE_DAYS = 30
+MAX_USAGE_DAYS = 366
 
 # The host is a name, an IPv4 address or a bracketed IPv6 address. No user, path or wildcard.
 _ORIGIN = re.compile(r"(https?)://([a-z0-9_.-]+|\[[0-9a-f:.]+\])(?::([0-9]{1,5}))?")
@@ -160,3 +165,84 @@ async def delete_key(site_id: UUID, kid: Annotated[str, Path(pattern="^[0-9a-f]{
 @router.delete("/{site_id}", status_code=204, response_class=Response)
 async def remove_site(site_id: UUID):
     await delete_site(site_id)
+
+
+async def _existing_site(site_id: UUID) -> UUID:
+    """The site in the path. A report opens a session for it only once it is known to exist."""
+    async with system_session() as s:
+        if await s.get(Site, site_id) is None:
+            raise _no_such_site()
+    return site_id
+
+
+ExistingSite = Annotated[UUID, Depends(_existing_site)]
+
+
+@router.get("/{site_id}/usage")
+async def get_usage(
+    site_id: ExistingSite,
+    first: Annotated[date | None, Query(alias="from")] = None,
+    last: Annotated[date | None, Query(alias="to")] = None,
+):
+    """What the site used each day, both ends included. Days are in UTC, as they are counted."""
+    last = last or datetime.now(UTC).date()
+    if first is None:
+        # No date is earlier than date.min.
+        first = last - min(timedelta(days=USAGE_DAYS - 1), last - date.min)
+    if not 0 <= (last - first).days < MAX_USAGE_DAYS:
+        raise ApiError(
+            "invalid_request",
+            f"from must not be after to, and at most {MAX_USAGE_DAYS} days may be asked for",
+        )
+    async with tenant_session(site_id) as s:
+        days = await s.execute(
+            select(
+                UsageDaily.day,
+                UsageDaily.messages,
+                UsageDaily.input_tokens,
+                UsageDaily.output_tokens,
+                UsageDaily.unanswered,
+            )
+            .where(UsageDaily.site_id == site_id, UsageDaily.day.between(first, last))
+            .order_by(UsageDaily.day)
+        )
+    return {"days": [dict(row) for row in days.mappings()]}
+
+
+@router.get("/{site_id}/conversations")
+async def list_conversations(
+    site_id: ExistingSite,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    before: AwareDatetime | None = None,
+):
+    """The newest first. next_before, sent back as before, gets the ones that follow."""
+    message_count = (
+        select(func.count())
+        .where(Message.site_id == site_id, Message.conversation_id == Conversation.id)
+        .scalar_subquery()
+    )
+    query = (
+        select(
+            Conversation.external_id.label("id"),
+            Conversation.created_at,
+            Conversation.last_message_at,
+            message_count.label("message_count"),
+        )
+        .where(Conversation.site_id == site_id)
+        .order_by(Conversation.last_message_at.desc(), Conversation.external_id)
+        .limit(limit + 1)  # one more, to know whether any remain
+    )
+    if before is not None:
+        query = query.where(Conversation.last_message_at < before)
+    async with tenant_session(site_id) as s:
+        rows = [dict(row) for row in (await s.execute(query)).mappings()]
+    page = rows[:limit]
+    return {
+        "conversations": page,
+        "next_before": page[-1]["last_message_at"] if len(rows) > limit else None,
+    }
+
+
+@router.get("/{site_id}/conversations/{conversation_id}")
+async def get_conversation(site_id: ExistingSite, conversation_id: ConversationId):
+    return await read_conversation(site_id, conversation_id)

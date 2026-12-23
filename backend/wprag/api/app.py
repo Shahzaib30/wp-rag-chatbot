@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 
-from wprag.api import admin, chat, health, ingest, site
+from wprag.api import admin, chat, conversations, health, ingest, site
 from wprag.config import Settings
 from wprag.db import dispose_engine
 from wprag.errors import ApiError, error_response
@@ -126,6 +126,6 @@ def create_app(settings: Settings, embedder=None, reranker=None, chat_model=None
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(HTTPException, _http_error)
-    for module in (health, site, admin, ingest, chat):
+    for module in (health, site, admin, ingest, chat, conversations):
         app.include_router(module.router)
     return app

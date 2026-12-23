@@ -2,14 +2,14 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, model_validator
-from sqlalchemy import update
+from sqlalchemy import delete, update
 
 from wprag.api.admin import DontKnowText, Language
 from wprag.auth import SiteContext, require_api_key
-from wprag.db import system_session
-from wprag.models import Site
+from wprag.db import system_session, tenant_session
+from wprag.models import Conversation, Document, IngestJob, Site, UsedPass
 
 router = APIRouter(prefix="/v1")
 
@@ -44,3 +44,17 @@ async def put_settings(body: SiteSettings, caller: Caller):
             .returning(Site.dont_know_text, Site.language)
         )
     return dict(saved.mappings().one())
+
+
+@router.delete("/site-data", status_code=204, response_class=Response)
+async def delete_site_data(caller: Caller):
+    """Removes what the site has stored here, as when the plugin is uninstalled.
+
+    The site, its keys and its usage counts stay.
+    """
+    async with tenant_session(caller.site.id) as s:
+        # Jobs go first. The worker writes nothing for a job that is gone, also one it is already
+        # running, and this waits for one it is committing, whose document is then deleted below.
+        # Chunks and messages cascade.
+        for model in (IngestJob, Document, Conversation, UsedPass):
+            await s.execute(delete(model).where(model.site_id == caller.site.id))

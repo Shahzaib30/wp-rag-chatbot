@@ -2,8 +2,9 @@ import asyncio
 import json
 import os
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -21,11 +22,20 @@ from wprag.ingest.worker import run_one_job
 from wprag.llm.provider import FakeChatModel
 from wprag.ml.embedder import FakeEmbedder
 from wprag.ml.reranker import FakeReranker
-from wprag.models import EMBEDDING_DIMENSIONS, Base, Chunk, Document, Site
+from wprag.models import (
+    EMBEDDING_DIMENSIONS,
+    Base,
+    Chunk,
+    Conversation,
+    Document,
+    Message,
+    Site,
+)
 from wprag.security.keys import derive_pass_key, parse_api_key
 from wprag.security.passes import PassClaims, sign_pass
 
 BACKEND = Path(__file__).resolve().parents[1]
+SOURCE = {"n": 1, "title": "Shipping", "url": "https://shop.test/shipping"}
 DB_AT = "127.0.0.1:54329/wprag_test"
 
 # Assigned, not defaulted: the tests drop the schema, so they must never follow the caller's
@@ -293,3 +303,45 @@ def read_events(response) -> list[tuple[str, dict]]:
 @pytest.fixture
 def operator_headers(settings) -> dict[str, str]:
     return auth(settings.operator_token)
+
+
+@pytest.fixture
+def two_sites_with_keys(site_with_key, other_site_with_key):
+    return site_with_key, other_site_with_key
+
+
+@pytest.fixture
+def conversation_on(clean_db):
+    """Inserts a conversation of alternating user and assistant messages, one second apart.
+
+    Returns its external id, the one WordPress knows. A later `at` makes a newer conversation.
+    """
+
+    async def _conversation_on(site: Site, messages: int = 2, at: datetime | None = None) -> UUID:
+        at = at or datetime.now(UTC) - timedelta(minutes=1)
+        times = [at + timedelta(seconds=i) for i in range(messages)]
+        conversation = Conversation(
+            site_id=site.id,
+            external_id=uuid4(),
+            visitor_id=uuid4(),
+            created_at=at,
+            last_message_at=times[-1] if times else at,
+        )
+        async with tenant_session(site.id) as s:
+            s.add(conversation)
+            await s.flush()
+            for i, created_at in enumerate(times):
+                reply = i % 2 == 1
+                s.add(
+                    Message(
+                        site_id=site.id,
+                        conversation_id=conversation.id,
+                        role="assistant" if reply else "user",
+                        content=f"{'answer' if reply else 'question'} {i // 2}",
+                        sources=[SOURCE] if reply else [],
+                        created_at=created_at,
+                    )
+                )
+        return conversation.external_id
+
+    return _conversation_on
