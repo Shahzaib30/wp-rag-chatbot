@@ -11,8 +11,8 @@ from langgraph.runtime import Runtime
 
 from wprag.chat import retrieve
 from wprag.chat.prompts import (
+    CITATION_CHARS,
     GREETING_TEXT,
-    NO_ANSWER,
     REFUSAL_TEXT,
     answer_messages,
     rewrite_messages,
@@ -45,7 +45,18 @@ _GREETINGS = {
     "thank you",
 }
 _CITATION = re.compile(r"\[(\d+)\]")
-_SIGNAL = re.compile(re.escape(NO_ANSWER), re.IGNORECASE)
+# Inside its brackets, a citation as the model may write it: [1], [ 1 ], [1, 2] or [^1].
+_MARKER = re.compile(rf"{CITATION_CHARS}*")
+_CUT_MARKER = re.compile(rf"\[{CITATION_CHARS}*\Z")
+
+# prompts.NO_ANSWER, which markdown may escape. It is never part of an answer.
+_SIGNAL = re.compile(r"NO\\?_ANSWER", re.IGNORECASE)
+_SIGNAL_START = re.compile(r"(?:NO?|NO\\|NO\\?_(?:A|AN|ANS|ANSW|ANSWE)?)\Z", re.IGNORECASE)
+# With a space or a hyphen it may be ordinary words, so it only counts if nothing else is said.
+_ONLY_SIGNAL = re.compile(r"[\W_]*NO\\?[_\s-]ANSWER(?:\[\d+\]|[\W_])*", re.IGNORECASE)
+_ONLY_SIGNAL_START = re.compile(
+    r"[\W_]*(?:NO?|NO\\|NO\\?[_\s-](?:A|AN|ANS|ANSW|ANSWE)?)?", re.IGNORECASE
+)
 
 
 @dataclass
@@ -96,8 +107,8 @@ _Runtime = Runtime[_Context]
 class _AnswerFilter:
     """Decides what of a streamed answer can be shown.
 
-    Whatever feed and finish return is final: it holds no citation of a passage that does not
-    exist, and no part of the no-answer signal.
+    Whatever feed and finish return is final: its citations all have the form [n] and name a
+    passage that exists, and it holds no part of the no-answer signal.
     """
 
     def __init__(self, passages: int):
@@ -110,15 +121,18 @@ class _AnswerFilter:
     def feed(self, piece: str) -> str:
         self._pending += "".join(map(self._check_citation, piece))
         self._look_for_signal()
-        if self.no_answer or (not self.text and len(self._pending) < HELD_START):
+        if self.no_answer or (not self.text and self._may_be_only_signal()):
             return ""
-        return self._release(len(self._pending) - self._signal_start())
+        start = _SIGNAL_START.search(self._pending)
+        return self._release(start.start() if start else len(self._pending))
 
     def finish(self) -> str:
         # The output limit can cut a citation in two.
-        self._pending += re.sub(r"\[\d*$", "", self._bracket)
+        self._pending += _CUT_MARKER.sub("", self._bracket)
         self._bracket = ""
         self._look_for_signal()
+        if not self.text and _ONLY_SIGNAL.fullmatch(self._pending):
+            self.no_answer = True
         return "" if self.no_answer else self._release(len(self._pending))
 
     def _check_citation(self, char: str) -> str:
@@ -128,16 +142,17 @@ class _AnswerFilter:
         self._bracket += char
         inside = self._bracket[self._bracket.rindex("[") + 1 :]
         if char == "]":
-            if inside[:-1].isdecimal():
+            numbers = re.findall(r"\d+", inside)
+            if numbers and _MARKER.fullmatch(inside[:-1]):
                 before = self._bracket[: -len(inside) - 1]
-                n = int(inside[:-1])
-                if not 1 <= n <= self._passages:
+                valid = [n for n in map(int, numbers) if 1 <= n <= self._passages]
+                if not valid or "^" in inside:
                     # What stood before the marker can still open another one.
                     self._bracket = before
                     return ""
-                self._bracket = f"{before}[{n}]"
-        # A number is held however long it gets, or the end of its marker would be missed.
-        elif len(inside) <= HELD_BRACKET or inside.isdecimal():
+                self._bracket = before + "".join(f"[{n}]" for n in valid)
+        # A marker is held however long it gets, or its end would be missed.
+        elif len(inside) <= HELD_BRACKET or _MARKER.fullmatch(inside):
             return ""
         settled, self._bracket = self._bracket, ""
         return settled
@@ -145,12 +160,12 @@ class _AnswerFilter:
     def _look_for_signal(self) -> None:
         self.no_answer = self.no_answer or bool(_SIGNAL.search(self._pending))
 
-    def _signal_start(self) -> int:
-        """The length of the longest end of the pending text that may begin the signal."""
-        for length in range(len(NO_ANSWER) - 1, 0, -1):
-            if self._pending[-length:].upper() == NO_ANSWER[:length]:
-                return length
-        return 0
+    def _may_be_only_signal(self) -> bool:
+        return (
+            len(self._pending) < HELD_START
+            or _ONLY_SIGNAL_START.fullmatch(self._pending) is not None
+            or _ONLY_SIGNAL.fullmatch(self._pending) is not None
+        )
 
     def _release(self, length: int) -> str:
         shown, self._pending = self._pending[:length], self._pending[length:]
@@ -195,10 +210,11 @@ async def _contextualize(state: _State, runtime: _Runtime) -> _State:
     rewritten, usage = await runtime.context.deps.chat_model.complete(
         rewrite_messages(state["question"], history), REWRITE_TOKENS
     )
-    return {
-        "question": " ".join(rewritten.split()) or state["question"],
-        "usage": _sum(state["usage"], usage),
-    }
+    question = " ".join(rewritten.split())
+    # The rewrite draws on earlier turns, so it can hold an attack that the question did not.
+    if not question or is_attack(question):
+        question = state["question"]
+    return {"question": question, "usage": _sum(state["usage"], usage)}
 
 
 async def _retrieve(state: _State, runtime: _Runtime) -> _State:
@@ -261,12 +277,10 @@ async def _verify(state: _State, runtime: _Runtime) -> _State:
     cited = sorted({int(n) for n in _CITATION.findall(state["draft"])})
     if not cited:
         return await _dont_know(state, runtime)
-    sources: dict[str, dict] = {}
-    for n in cited:
-        passage = state["passages"][n - 1]
-        sources.setdefault(passage.url, {"n": n, "title": passage.title, "url": passage.url})
-    result = ChatResult(state["draft"], list(sources.values()), True, state["usage"])
-    await runtime.context.emit(Event("sources", {"sources": result.sources}))
+    passages = state["passages"]
+    sources = [{"n": n, "title": passages[n - 1].title, "url": passages[n - 1].url} for n in cited]
+    result = ChatResult(state["draft"], sources, True, state["usage"])
+    await runtime.context.emit(Event("sources", {"sources": sources}))
     return {"result": result}
 
 
