@@ -236,14 +236,37 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 		$this->assertSame( 'pending', $this->row( $id )->status );
 	}
 
-	public function test_a_skipped_document_is_sent_as_a_delete_and_its_row_dropped() {
+	public function test_a_skipped_document_is_sent_as_a_delete_once_and_its_row_kept() {
 		$id = $this->posts( 1 )[0];
 		add_filter( 'wprag_document', '__return_null' );
 
 		$this->assert_result( 1, 0, 0, null, Indexer::run_batch() );
 
 		$this->assertSame( array( $id => 'delete' ), $this->sent() );
-		$this->assertNull( $this->row( $id ) );
+		$this->assertSame( 'upsert', $this->row( $id )->action );
+		$this->assertSame( 'skipped', $this->row( $id )->status );
+		$this->assertSame( '0', $this->row( $id )->attempts );
+		$this->assertSame( '', $this->row( $id )->last_error );
+		$this->assertSame( array(), Queue::valid_ids() );
+
+		Indexer::run_batch();
+		$this->assertCount( 1, $this->requests );
+	}
+
+	public function test_the_delete_of_a_skipped_document_is_retried_until_it_is_taken() {
+		$id = $this->posts( 1 )[0];
+		add_filter( 'wprag_document', '__return_null' );
+		$this->backend = static fn() => new WP_Error( 'http_request_failed', 'Down' );
+		for ( $i = 0; $i < 6; $i++ ) {
+			$this->make_due();
+			Indexer::run_batch();
+		}
+		$this->assertSame( 'pending', $this->row( $id )->status );
+
+		$this->backend = null;
+		$this->make_due();
+		Indexer::run_batch();
+		$this->assertSame( 'skipped', $this->row( $id )->status );
 	}
 
 	public function test_rejected_documents_are_failed_with_the_reason_and_others_sent() {
@@ -683,14 +706,98 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 	}
 
 	public function test_posts_the_filter_skips_do_not_make_the_list_incomplete() {
-		list( $skipped, $kept ) = $this->posts( 2 );
-		add_filter( 'wprag_document', static fn( $document, $post ) => $post->ID === $skipped ? null : $document, 10, 2 );
+		$ids     = $this->posts( 4 );
+		$skipped = array( $ids[0], $ids[2] );
+		add_filter( 'wprag_document', static fn( $document, $post ) => in_array( $post->ID, $skipped, true ) ? null : $document, 10, 2 );
 		Indexer::start_full_run();
 
 		Indexer::run_batch();
 
 		$this->assertCount( 2, $this->requests );
-		$this->assertSame( array( (string) $kept ), $this->requests[1]['body']['valid_ids'] );
+		$this->assertSame( array( (string) $ids[1], (string) $ids[3] ), $this->requests[1]['body']['valid_ids'] );
+		$this->assertFalse( get_option( 'wprag_last_index_error' ) );
+	}
+
+	public function test_a_post_skipped_twice_does_not_hide_a_missing_row() {
+		global $wpdb;
+		list( $skipped, , $missing ) = $this->posts( 3 );
+		add_filter( 'wprag_document', static fn( $document, $post ) => $post->ID === $skipped ? null : $document, 10, 2 );
+		Indexer::start_full_run();
+		$wpdb->delete( Schema::table( 'queue' ), array( 'post_id' => $missing ) );
+		// Saved while its batch is on its way, so it is skipped a second time in the same run.
+		$this->backend = function () use ( $skipped ) {
+			$this->backend = null;
+			wp_update_post(
+				array(
+					'ID'         => $skipped,
+					'post_title' => 'Saved again',
+				)
+			);
+			return null;
+		};
+
+		Indexer::run_batch();
+		$this->assertSame( 'pending', $this->row( $skipped )->status );
+		Indexer::run_batch();
+
+		$this->assertSame( 'skipped', $this->row( $skipped )->status );
+		$this->assertSame( array( '/v1/ingest', '/v1/ingest' ), array_column( $this->requests, 'path' ) );
+		$this->assertFalse( Indexer::run_is_open() );
+		$this->assertSame( 'incomplete_list', get_option( 'wprag_last_index_error' ) );
+	}
+
+	public function test_other_rows_do_not_make_up_for_a_missing_one() {
+		global $wpdb;
+		$ids = $this->posts( 2 );
+		Indexer::start_full_run();
+		$wpdb->delete( Schema::table( 'queue' ), array( 'post_id' => $ids[1] ) );
+		// A post that is gone leaves the totals even.
+		Queue::enqueue( 999999, 'upsert' );
+		$wpdb->update( Schema::table( 'queue' ), array( 'status' => 'failed' ), array( 'post_id' => 999999 ) );
+
+		Indexer::run_batch();
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( 'incomplete_list', get_option( 'wprag_last_index_error' ) );
+	}
+
+	public function test_a_skipped_post_the_filter_later_accepts_is_sent_and_listed() {
+		$id   = $this->posts( 1 )[0];
+		$skip = static fn() => null;
+		add_filter( 'wprag_document', $skip );
+		Indexer::run_batch();
+		$this->assertSame( 'skipped', $this->row( $id )->status );
+		remove_filter( 'wprag_document', $skip );
+
+		Indexer::start_full_run();
+		Indexer::run_batch();
+
+		$this->assertSame( array( $id => 'upsert' ), $this->sent( 1 ) );
+		$this->assertSame( array( (string) $id ), $this->requests[2]['body']['valid_ids'] );
+	}
+
+	public function test_a_failed_reconcile_opens_no_run_and_closes_an_older_one() {
+		$this->posts( 1 );
+		Indexer::start_full_run();
+		$this->assertTrue( Indexer::run_is_open() );
+
+		$result = $this->with_broken_queries( '/^UPDATE .*wprag_queue`? AS q LEFT JOIN/s', array( Indexer::class, 'start_full_run' ) );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'wprag_queue_failed', $result->get_error_code() );
+		$this->assertFalse( Indexer::run_is_open() );
+	}
+
+	public function test_an_unanswered_check_for_missing_rows_keeps_the_run_open() {
+		$this->posts( 1 );
+		Indexer::start_full_run();
+
+		$this->with_broken_queries( '/^SELECT COUNT.*LEFT JOIN/s', array( Indexer::class, 'run_batch' ) );
+		$this->assertCount( 1, $this->requests );
+		$this->assertTrue( Indexer::run_is_open() );
+
+		Indexer::run_batch();
+		$this->assertSame( '/v1/ingest/finish', $this->requests[1]['path'] );
 	}
 
 	public function test_a_run_opened_by_another_process_is_seen_and_finished() {
@@ -699,6 +806,7 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 		Indexer::run_batch();
 		// This process has looked before and remembers that there is none.
 		$this->assertFalse( get_option( 'wprag_full_run' ) );
+		$this->assertFalse( Indexer::run_is_open() );
 		$wpdb->insert(
 			$wpdb->options,
 			array(
@@ -707,6 +815,7 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 				'autoload'     => 'off',
 			)
 		);
+		$this->assertTrue( Indexer::run_is_open() );
 
 		do_action( Indexer::HOOK );
 

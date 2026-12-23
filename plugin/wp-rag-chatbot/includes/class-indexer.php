@@ -164,14 +164,13 @@ final class Indexer {
 	 * @return int|\WP_Error The number of posts, or wprag_queue_failed: no run is open then.
 	 */
 	public static function start_full_run(): int|\WP_Error {
-		Queue::reconcile();
-		$count = Queue::enqueue_all( (array) Options::get( 'post_types' ) );
+		$count = false === Queue::reconcile() ? false : Queue::enqueue_all( (array) Options::get( 'post_types' ) );
 
 		// What this process remembers may be out of date.
 		wp_cache_delete( self::RUN_OPTION, 'options' );
 
 		if ( false === $count ) {
-			// An older run must not end either: the queue may lack posts.
+			// An older run must not end either: the queue may lack posts, or still list withdrawn ones.
 			delete_option( self::RUN_OPTION );
 
 			return new \WP_Error( 'wprag_queue_failed', __( 'The pages could not be queued. Please try again.', 'wp-rag-chatbot' ) );
@@ -185,13 +184,19 @@ final class Indexer {
 				'id'      => wp_generate_uuid4(),
 				'started' => time(),
 				'queued'  => $count,
-				'skipped' => 0,
 			),
 			false
 		);
 		self::schedule();
 
 		return $count;
+	}
+
+	/**
+	 * Whether a full run is open, also when another process has just opened or ended it.
+	 */
+	public static function run_is_open(): bool {
+		return null !== self::read_run();
 	}
 
 	/**
@@ -221,7 +226,7 @@ final class Indexer {
 	 * Ends an open full run once nothing is pending, by sending the ids to keep.
 	 */
 	public static function maybe_finish_run(): void {
-		if ( null === self::read_run() || Queue::counts()['pending'] > 0 ) {
+		if ( ! self::run_is_open() || Queue::counts()['pending'] > 0 ) {
 			return;
 		}
 
@@ -249,8 +254,9 @@ final class Indexer {
 		}
 		$run = (array) maybe_unserialize( $stored );
 
-		$indexable = Queue::count_indexable( (array) Options::get( 'post_types' ) );
-		if ( null === $indexable ) {
+		// The backend removes what is not listed, so one post without a row is reason enough to stop.
+		$incomplete = Queue::lacks_posts( (array) Options::get( 'post_types' ) );
+		if ( null === $incomplete ) {
 			return;
 		}
 		$ids = Queue::valid_ids();
@@ -261,7 +267,7 @@ final class Indexer {
 		// An empty list empties the site's index, so it has to be certain that there is nothing to keep.
 		$unsafe = array() === $ids && 0 !== ( $run['queued'] ?? null );
 		$error  = null;
-		if ( count( $ids ) + (int) ( $run['skipped'] ?? 0 ) < $indexable ) {
+		if ( $incomplete ) {
 			$error = 'incomplete_list';
 		} elseif ( ! $unsafe && count( $ids ) <= self::MAX_VALID_IDS ) {
 			$client   = Client::from_options();
@@ -275,7 +281,7 @@ final class Indexer {
 		}
 
 		// Only this run: another may have been started while the backend answered.
-		if ( self::replace_run( $stored, null ) && null !== $error ) {
+		if ( self::close_run( $stored ) && null !== $error ) {
 			update_option( self::ERROR_OPTION, $error, false );
 		}
 	}
@@ -405,7 +411,7 @@ final class Indexer {
 		}
 
 		$item = self::delete_item( $row );
-		// The filter's choice, which the end of a full run has to allow for.
+		// The filter's choice: the row is kept once the delete is sent.
 		$item['row']->skipped = $post && Post_Watcher::is_indexable( $post );
 
 		return $item;
@@ -561,8 +567,9 @@ final class Indexer {
 			}
 		}
 
-		Queue::mark_sent( $sent );
-		self::count_skipped( count( array_filter( $sent, static fn( $row ) => ! empty( $row->skipped ) ) ) );
+		$skipped = array_filter( $sent, static fn( $row ) => ! empty( $row->skipped ) );
+		Queue::mark_skipped( $skipped );
+		Queue::mark_sent( array_diff_key( $sent, $skipped ) );
 		Queue::mark_retry( $unknown, 'wprag_bad_response' );
 
 		return self::result( count( $sent ), $failed, array() === $unknown ? null : 'wprag_bad_response' );
@@ -598,26 +605,10 @@ final class Indexer {
 	 * Whether the cron event is still needed.
 	 */
 	private static function has_work(): bool {
-		return Queue::counts()['pending'] > 0 || null !== self::read_run();
+		return Queue::counts()['pending'] > 0 || self::run_is_open();
 	}
 
-	/**
-	 * Adds posts the wprag_document filter skipped to the open run, if there is one.
-	 *
-	 * @param int $count How many.
-	 */
-	private static function count_skipped( int $count ): void {
-		$stored = $count > 0 ? self::read_run() : null;
-		if ( null === $stored ) {
-			return;
-		}
-
-		$run            = (array) maybe_unserialize( $stored );
-		$run['skipped'] = (int) ( $run['skipped'] ?? 0 ) + $count;
-		self::replace_run( $stored, maybe_serialize( $run ) );
-	}
-
-	// The open run is read and replaced past the options cache, which another process does not update.
+	// The open run is read and closed past the options cache, which another process does not update.
 	// phpcs:disable WordPress.DB.DirectDatabaseQuery
 
 	/**
@@ -632,24 +623,23 @@ final class Indexer {
 	}
 
 	/**
-	 * Replaces or deletes the open run, if it is still the same.
+	 * Closes the open run, if it is still the same.
 	 *
-	 * @param string      $stored What read_run() returned.
-	 * @param string|null $new_value The new value, or null to delete it.
+	 * @param string $stored What read_run() returned.
 	 */
-	private static function replace_run( string $stored, ?string $new_value ): bool {
+	private static function close_run( string $stored ): bool {
 		global $wpdb;
 
-		$where   = array(
-			'option_name'  => self::RUN_OPTION,
-			'option_value' => $stored,
+		$closed = $wpdb->delete(
+			$wpdb->options,
+			array(
+				'option_name'  => self::RUN_OPTION,
+				'option_value' => $stored,
+			)
 		);
-		$changed = null === $new_value
-			? $wpdb->delete( $wpdb->options, $where )
-			: $wpdb->update( $wpdb->options, array( 'option_value' => $new_value ), $where );
 		wp_cache_delete( self::RUN_OPTION, 'options' );
 
-		return 1 === $changed;
+		return 1 === $closed;
 	}
 
 	// The lock is one row, changed by single statements that tell from the affected rows who won. The

@@ -105,26 +105,34 @@ final class Queue {
 		Indexer::schedule();
 
 		// Affected rows would count an overwritten row twice.
-		return self::count_indexable( $post_types ) ?? false;
+		$count = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE {$where}", $wpdb->posts ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared in indexable_where().
+
+		return null === $count ? false : (int) $count;
 	}
 
 	/**
-	 * Counts the published, password-free posts of the given types that are public.
+	 * Whether any post that may be in the index has no upsert row, whatever other rows there are.
 	 *
 	 * @param string[] $post_types Post type names.
-	 * @return int|null Null when the database failed.
+	 * @return bool|null Null when the database failed.
 	 */
-	public static function count_indexable( array $post_types ): ?int {
+	public static function lacks_posts( array $post_types ): ?bool {
 		global $wpdb;
 
 		$where = self::indexable_where( $post_types );
 		if ( null === $where ) {
-			return 0;
+			return false;
 		}
 
-		$count = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE {$where}", $wpdb->posts ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared in indexable_where().
+		$missing = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(*) FROM %i AS p LEFT JOIN %i AS q ON q.post_id = p.ID AND q.action = 'upsert' WHERE q.post_id IS NULL AND {$where}", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared in indexable_where().
+				$wpdb->posts,
+				Schema::table( 'queue' )
+			)
+		);
 
-		return null === $count ? null : (int) $count;
+		return null === $missing ? null : (int) $missing > 0;
 	}
 
 	/**
@@ -179,9 +187,9 @@ final class Queue {
 	 * Turns every upsert whose post may not be in the index into a pending delete, in one statement. It
 	 * catches changes made without the hooks: while the plugin was off, or straight in the database.
 	 *
-	 * @return int The number of rows changed.
+	 * @return int|false The number of rows changed, or false when the database failed.
 	 */
-	public static function reconcile(): int {
+	public static function reconcile(): int|false {
 		global $wpdb;
 
 		$types = array_values( array_intersect( (array) Options::get( 'post_types' ), Post_Watcher::public_types() ) );
@@ -204,7 +212,7 @@ final class Queue {
 
 		Indexer::schedule();
 
-		return (int) $changed;
+		return $changed;
 	}
 
 	/**
@@ -268,6 +276,26 @@ final class Queue {
 				$row,
 				array(
 					'status'     => 'sent',
+					'attempts'   => 0,
+					'last_error' => '',
+					'updated_at' => self::now(),
+				)
+			);
+		}
+	}
+
+	/**
+	 * Records that the wprag_document filter keeps a post out of the index and that its delete was sent. The
+	 * row stays an upsert, so that the next save or full run asks the filter again.
+	 *
+	 * @param object[] $rows Rows as due() returned them.
+	 */
+	public static function mark_skipped( array $rows ): void {
+		foreach ( $rows as $row ) {
+			self::change(
+				$row,
+				array(
+					'status'     => 'skipped',
 					'attempts'   => 0,
 					'last_error' => '',
 					'updated_at' => self::now(),
@@ -393,7 +421,7 @@ final class Queue {
 	 * Returns the number of rows in each status, and as stuck_deletes how many pending deletes have failed
 	 * five times or more.
 	 *
-	 * @return array{pending: int, sent: int, failed: int, stuck_deletes: int}
+	 * @return array{pending: int, sent: int, failed: int, skipped: int, stuck_deletes: int}
 	 */
 	public static function counts(): array {
 		global $wpdb;
@@ -402,6 +430,7 @@ final class Queue {
 			'pending' => 0,
 			'sent'    => 0,
 			'failed'  => 0,
+			'skipped' => 0,
 		);
 		foreach ( $wpdb->get_results( $wpdb->prepare( 'SELECT status, COUNT(*) AS total FROM %i GROUP BY status', Schema::table( 'queue' ) ) ) as $row ) {
 			$counts[ $row->status ] = (int) $row->total;
@@ -432,14 +461,15 @@ final class Queue {
 	}
 
 	/**
-	 * Returns the ids of every post that belongs in the index, whatever its row's status.
+	 * Returns the ids of every post that belongs in the index: every upsert, also a failed one, but not those
+	 * the wprag_document filter skipped.
 	 *
 	 * @return string[]
 	 */
 	public static function valid_ids(): array {
 		global $wpdb;
 
-		return $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM %i WHERE action = 'upsert' ORDER BY post_id", Schema::table( 'queue' ) ) );
+		return $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM %i WHERE action = 'upsert' AND status <> 'skipped' ORDER BY post_id", Schema::table( 'queue' ) ) );
 	}
 
 	/**

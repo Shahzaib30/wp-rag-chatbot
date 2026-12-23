@@ -250,6 +250,7 @@ class WPRAG_Queue_Test extends WPRAG_TestCase {
 		Queue::enqueue( $ids['gone'], 'upsert' );
 		Queue::mark_sent( Queue::due( 100 ) );
 		$this->set( $ids['draft'], array( 'status' => 'failed' ) );
+		$this->set( $ids['private'], array( 'status' => 'skipped' ) );
 		$known_delete = self::factory()->post->create( array( 'post_status' => 'draft' ) );
 		Queue::enqueue( $known_delete, 'delete' );
 		$before = $this->row( $keep );
@@ -290,6 +291,7 @@ class WPRAG_Queue_Test extends WPRAG_TestCase {
 				'pending'       => 1,
 				'sent'          => 0,
 				'failed'        => 2,
+				'skipped'       => 0,
 				'stuck_deletes' => 0,
 			),
 			Queue::counts()
@@ -319,6 +321,26 @@ class WPRAG_Queue_Test extends WPRAG_TestCase {
 		$this->set( 3, array( 'status' => 'failed' ) );
 
 		$this->assertSame( array( '1', '2', '3' ), Queue::valid_ids() );
+	}
+
+	public function test_a_skipped_post_is_counted_not_listed_and_queued_again_by_a_save() {
+		$id = self::factory()->post->create();
+
+		Queue::mark_skipped( array( $this->read( $id ) ) );
+
+		$this->assertSame( 1, Queue::counts()['skipped'] );
+		$this->assertSame( 0, Queue::counts()['pending'] );
+		$this->assertSame( array(), Queue::valid_ids() );
+		$this->assertFalse( Queue::lacks_posts( array( 'post' ) ) );
+
+		wp_update_post(
+			array(
+				'ID'         => $id,
+				'post_title' => 'Changed',
+			)
+		);
+		$this->assertSame( 'pending', $this->row( $id )->status );
+		$this->assertSame( array( (string) $id ), Queue::valid_ids() );
 	}
 
 	public function test_forget_all_empties_the_queue() {
