@@ -5,7 +5,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="WPRAG_")
+    model_config = SettingsConfigDict(
+        env_prefix="WPRAG_",
+        # A validation error would otherwise print the keys it was given into the logs.
+        hide_input_in_errors=True,
+    )
 
     database_url: str
     owner_database_url: str
