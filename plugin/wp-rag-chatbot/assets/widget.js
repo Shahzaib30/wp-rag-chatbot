@@ -44,6 +44,8 @@
 	// The answer in progress: { message, view, controller, announced, announcedAt, frame, finished }.
 	let current = null;
 	let waitUntil = 0;
+	// The lead form while it waits for the visitor: { element, fields, error, buttons, sending }.
+	let lead = null;
 
 	const host = document.createElement( 'div' );
 	host.id = 'wprag-root';
@@ -212,6 +214,10 @@
 		const notice = el( 'p', 'notice' );
 		notice.setAttribute( 'role', 'status' );
 
+		// Says why the input is off while the lead form has to be sent.
+		const locked = el( 'p', 'locked' );
+		locked.id = 'wprag-locked';
+
 		const form = el( 'div', 'composer' );
 		const input = el( 'textarea', 'input' );
 		input.rows = 1;
@@ -234,7 +240,7 @@
 		} );
 		form.append( input, send, stopButton );
 
-		panel.append( header, log, notice, form );
+		panel.append( header, log, notice, locked, form );
 		const footer = buildFooter();
 		if ( footer ) {
 			panel.append( footer );
@@ -244,7 +250,7 @@
 		// The page sees these as keys pressed on a div, and would run its shortcuts while the visitor types.
 		[ 'keydown', 'keypress', 'keyup' ].forEach( ( type ) => panel.addEventListener( type, ( event ) => event.stopPropagation() ) );
 
-		return { panel, header, log, list, announcer, notice, form, input, send, stopButton };
+		return { panel, header, log, list, announcer, notice, locked, form, input, send, stopButton };
 	}
 
 	function buildFooter() {
@@ -334,7 +340,7 @@
 		launcher.setAttribute( 'aria-expanded', 'true' );
 		resizeInput();
 		scrollToEnd();
-		ui.input.focus();
+		focusComposer();
 	}
 
 	// An answer in progress goes on, and is there when the chat is opened again.
@@ -367,7 +373,7 @@
 	// Moves focus itself at every step, not only at the ends, because Safari's Tab key
 	// skips links and buttons and would leave the panel.
 	function moveFocus( backwards ) {
-		const stops = Array.from( ui.panel.querySelectorAll( 'button:not(:disabled), a[href], textarea, [tabindex="0"]' ) )
+		const stops = Array.from( ui.panel.querySelectorAll( 'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), [tabindex="0"]' ) )
 			.filter( ( element ) => element.getClientRects().length );
 		if ( backwards ) {
 			stops.reverse();
@@ -394,6 +400,7 @@
 			addView( message );
 		} );
 		updateControls();
+		maybeShowLead();
 	}
 
 	// A message's elements. The body is not announced, as it changes on every frame: the
@@ -549,7 +556,15 @@
 		const streaming = null !== current;
 		ui.send.hidden = streaming;
 		ui.stopButton.hidden = ! streaming;
-		ui.send.disabled = isBlocked() || '' === ui.input.value.trim();
+		const locked = isLocked();
+		ui.input.disabled = locked;
+		ui.locked.textContent = locked ? strings.lead_locked : '';
+		if ( locked ) {
+			ui.input.setAttribute( 'aria-describedby', ui.locked.id );
+		} else {
+			ui.input.removeAttribute( 'aria-describedby' );
+		}
+		ui.send.disabled = locked || isBlocked() || '' === ui.input.value.trim();
 		ui.list.querySelectorAll( '.retry' ).forEach( ( element ) => {
 			element.disabled = isBlocked();
 		} );
@@ -557,7 +572,7 @@
 
 	function submit() {
 		const text = ui.input.value.trim();
-		if ( isBlocked() || '' === text ) {
+		if ( isLocked() || isBlocked() || '' === text ) {
 			return;
 		}
 		ui.input.value = '';
@@ -567,7 +582,7 @@
 		addView( question );
 		ask( text, addView( message ) );
 		scrollToEnd();
-		ui.input.focus();
+		focusComposer();
 	}
 
 	function retry( view ) {
@@ -579,7 +594,7 @@
 		delete view.message.code;
 		ask( question, view );
 		// The button that had the focus is gone.
-		ui.input.focus();
+		focusComposer();
 	}
 
 	// Blocks sending for a while, and says so once.
@@ -611,6 +626,202 @@
 			// Some WordPress locales, such as pt_PT_ao90, are not language tags.
 			return new Intl.NumberFormat( undefined, options ).format( value );
 		}
+	}
+
+	/* The lead form */
+
+	// While a form that cannot be skipped is waiting, no new question can be asked.
+	function isLocked() {
+		return null !== lead && ! config.leadSkippable;
+	}
+
+	// The input, or what stands in for it while it is off. A disabled element cannot take the focus.
+	function focusComposer() {
+		if ( ! isLocked() ) {
+			ui.input.focus();
+		} else if ( current ) {
+			ui.stopButton.focus();
+		} else {
+			lead.fields.name.input.focus();
+		}
+	}
+
+	// Shows the form once enough questions are answered, unless it was sent or skipped before.
+	function maybeShowLead() {
+		const due = config.leadAfter > 0 && state.answered >= config.leadAfter;
+		if ( lead || ! due || 'sent' === state.lead || 'skipped' === state.lead ) {
+			return;
+		}
+		const active = shadow.activeElement;
+		lead = buildLead();
+		ui.list.append( lead.element );
+		updateControls();
+
+		// The focus is taken only from inside the panel, and not from a question being typed,
+		// unless the input has just been switched off under it.
+		const typing = active === ui.input && '' !== ui.input.value;
+		if ( active && ui.panel.contains( active ) && ( ! typing || isLocked() ) ) {
+			lead.fields.name.input.focus();
+		}
+	}
+
+	// A label, its control and the place for what is wrong with it.
+	function buildField( key, type, labelText, errorText ) {
+		const row = el( 'div', 'checkbox' === type ? 'field consent' : 'field' );
+		const input = el( 'input' );
+		input.type = type;
+		input.id = 'wprag-lead-' + key;
+		input.required = true;
+		const label = el( 'label', '', labelText );
+		label.htmlFor = input.id;
+		const error = el( 'p', 'field-error' );
+		error.id = input.id + '-error';
+		error.setAttribute( 'aria-live', 'polite' );
+		if ( 'checkbox' === type ) {
+			row.append( input, label );
+		} else {
+			input.dir = 'auto';
+			input.autocomplete = key;
+			row.append( label, input );
+		}
+		row.append( error );
+		return { row, input, error, errorText };
+	}
+
+	function buildLead() {
+		const element = el( 'form', 'lead' );
+		// The messages are the widget's own, so that they are translated with it.
+		element.noValidate = true;
+		const title = el( 'p', 'lead-title', strings.lead_title );
+		title.id = 'wprag-lead-title';
+		element.setAttribute( 'aria-labelledby', title.id );
+
+		const fields = {
+			name: buildField( 'name', 'text', strings.lead_name, strings.lead_name_error ),
+			email: buildField( 'email', 'email', strings.lead_email, strings.lead_email_error ),
+			consent: buildField( 'consent', 'checkbox', config.privacyText || strings.lead_consent, strings.lead_consent_error ),
+		};
+		fields.name.input.maxLength = 100;
+		fields.email.input.maxLength = 254;
+
+		const url = core.safeUrl( config.privacyUrl );
+		if ( url ) {
+			// Beside the label, not in it: the label's click ticks the box.
+			const privacy = link( url, strings.privacy, 'noopener noreferrer' );
+			privacy.className = 'privacy';
+			fields.consent.row.insertBefore( privacy, fields.consent.error );
+		}
+
+		const error = el( 'p', 'error' );
+		error.setAttribute( 'aria-live', 'polite' );
+
+		const buttons = el( 'div', 'lead-buttons' );
+		const send = el( 'button', 'lead-send', strings.lead_send );
+		send.type = 'submit';
+		buttons.append( send );
+		if ( config.leadSkippable ) {
+			const skip = button( 'lead-skip' );
+			skip.textContent = strings.lead_skip;
+			skip.addEventListener( 'click', () => {
+				if ( ! lead.sending ) {
+					lead.element.remove();
+					endLead( 'skipped' );
+					focusComposer();
+				}
+			} );
+			buttons.append( skip );
+		}
+
+		element.append( title, fields.name.row, fields.email.row, fields.consent.row, error, buttons );
+		element.addEventListener( 'submit', ( event ) => {
+			event.preventDefault();
+			sendLead();
+		} );
+		return { element, fields, error, buttons, sending: false };
+	}
+
+	// Records what became of the form, and nothing that was typed into it.
+	function endLead( outcome ) {
+		state.lead = outcome;
+		store.save( state );
+		lead = null;
+		updateControls();
+	}
+
+	function markField( field, invalid ) {
+		field.error.textContent = invalid ? field.errorText : '';
+		if ( invalid ) {
+			field.input.setAttribute( 'aria-invalid', 'true' );
+			field.input.setAttribute( 'aria-describedby', field.error.id );
+		} else {
+			field.input.removeAttribute( 'aria-invalid' );
+			field.input.removeAttribute( 'aria-describedby' );
+		}
+	}
+
+	// The buttons are not disabled while sending, as the focused one would lose the focus.
+	function setSending( form, sending ) {
+		form.sending = sending;
+		Array.from( form.buttons.children ).forEach( ( element ) => element.setAttribute( 'aria-disabled', String( sending ) ) );
+	}
+
+	// What is typed here goes to WordPress only, and is kept nowhere in the browser.
+	async function sendLead() {
+		const form = lead;
+		if ( ! form || form.sending ) {
+			return;
+		}
+		const { name, email, consent } = form.fields;
+		const wrong = [
+			[ name, '' === name.input.value.trim() ],
+			[ email, '' === email.input.value || ! email.input.validity.valid ],
+			[ consent, ! consent.input.checked ],
+		].filter( ( [ field, invalid ] ) => {
+			markField( field, invalid );
+			return invalid;
+		} );
+		form.error.textContent = '';
+		if ( wrong.length ) {
+			wrong[ 0 ][ 0 ].input.focus();
+			return;
+		}
+
+		setSending( form, true );
+		let answer = null;
+		try {
+			answer = await postToWordpress( 'lead', {
+				name: name.input.value.trim(),
+				email: email.input.value,
+				consent: true,
+				page_url: window.location.href.split( '#' )[ 0 ],
+				cid: UUID.test( state.cid ) ? state.cid : '',
+			} );
+		} catch ( error ) {
+			// Not reached, or no session to be had.
+			answer = { body: { code: 'rate_limited' === error.code ? 'wprag_rate_limited' : '' } };
+		}
+		setSending( form, false );
+
+		if ( 201 === answer.status ) {
+			const hadFocus = form.element.contains( shadow.activeElement );
+			const thanks = el( 'p', 'lead-thanks', strings.lead_thanks );
+			form.element.replaceChildren( thanks );
+			form.element.removeAttribute( 'aria-labelledby' );
+			endLead( 'sent' );
+			if ( hadFocus ) {
+				focusComposer();
+			}
+			return;
+		}
+
+		const code = answer.body && answer.body.code;
+		const field = 'wprag_bad_request' === code && answer.body.data && answer.body.data.field;
+		if ( [ 'name', 'email', 'consent' ].includes( field ) ) {
+			markField( form.fields[ field ], true );
+			form.fields[ field ].input.focus();
+			return;
+		}
+		form.error.textContent = 'wprag_rate_limited' === code ? strings.rate_limited : strings.lead_failed;
 	}
 
 	/* Asking */
@@ -657,7 +868,7 @@
 			const run = current;
 			finish( run, 'stopped' );
 			run.controller.abort();
-			ui.input.focus();
+			focusComposer();
 		}
 	}
 
@@ -689,11 +900,11 @@
 		}
 		if ( shadow.activeElement === ui.stopButton ) {
 			// The button is about to go, and the focus with it.
-			ui.input.focus();
+			focusComposer();
 		}
 		updateControls();
 		if ( 'done' === status ) {
-			afterCompletedAnswer( state );
+			afterCompletedAnswer();
 		}
 		if ( follow ) {
 			scrollToEnd();
@@ -701,13 +912,11 @@
 	}
 
 	/**
-	 * EXTENSION POINT: the lead form. Called after each answer that ended with done, and
-	 * never for stopped or failed ones. The form goes into ui.list, after the answer, when
-	 * chatState.answered reaches config.leadAfter and chatState.lead is still null.
-	 *
-	 * @param {Object} chatState The stored state: { cid, messages, answered, lead }.
+	 * Called after each answer that ended with done, and never for stopped or failed ones.
 	 */
-	function afterCompletedAnswer( chatState ) {} // eslint-disable-line no-unused-vars
+	function afterCompletedAnswer() {
+		maybeShowLead();
+	}
 
 	function scheduleRender( run ) {
 		if ( run.frame ) {
@@ -825,33 +1034,40 @@
 	}
 
 	async function requestPass( signal ) {
-		let renewed = false;
 		for ( ;; ) {
-			await getSession();
 			const cid = UUID.test( state.cid ) ? state.cid : null;
-			const { ok, body } = await requestWordpress( config.restUrl + 'pass', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json', 'X-WPRAG-Nonce': nonce },
-				body: JSON.stringify( cid ? { cid } : {} ),
-			}, signal );
+			const { ok, body } = await postToWordpress( 'pass', cid ? { cid } : {}, signal );
 			if ( ok && body && 'string' === typeof body.pass && core.isChatUrl( body.chat_url, window.location.protocol ) ) {
 				state.cid = body.cid;
 				// Now, as the visitor may leave before the answer ends.
 				store.save( state );
 				return { pass: body.pass, chatUrl: body.chat_url };
 			}
-			const code = body && body.code;
-			if ( ! renewed && [ 'wprag_bad_nonce', 'wprag_no_session' ].includes( code ) ) {
-				renewed = true;
-				nonce = null;
-				continue;
-			}
-			if ( cid && 'wprag_bad_request' === code ) {
+			if ( cid && body && 'wprag_bad_request' === body.code ) {
 				// Only an altered conversation id can cause this. Go on without it.
 				state.cid = null;
 				continue;
 			}
 			throw wordpressError( body );
+		}
+	}
+
+	// Posts to one of the plugin's routes. A nonce or cookie that has run out is renewed, once.
+	async function postToWordpress( route, data, signal ) {
+		let renewed = false;
+		for ( ;; ) {
+			await getSession();
+			const answer = await requestWordpress( config.restUrl + route, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'X-WPRAG-Nonce': nonce },
+				body: JSON.stringify( data ),
+			}, signal );
+			const code = answer.body && answer.body.code;
+			if ( renewed || ! [ 'wprag_bad_nonce', 'wprag_no_session' ].includes( code ) ) {
+				return answer;
+			}
+			renewed = true;
+			nonce = null;
 		}
 	}
 
@@ -897,7 +1113,7 @@
 		}
 		return withTimeout( WORDPRESS_WAIT_MS, controller, async () => {
 			const response = await request( url, { ...options, credentials: 'same-origin', signal: controller.signal } );
-			return { ok: response.ok, body: await readJson( response ) };
+			return { ok: response.ok, status: response.status, body: await readJson( response ) };
 		} );
 	}
 

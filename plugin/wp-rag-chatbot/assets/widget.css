@@ -64,6 +64,7 @@
 }
 
 button,
+input,
 textarea {
 	margin: 0;
 	font: inherit;
@@ -290,9 +291,116 @@ code {
 	font-weight: 600;
 }
 
+/* Lead form */
+
+.lead {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin: 0;
+	padding: 14px;
+	border: 1px solid var(--line);
+	border-radius: 14px;
+	background: var(--soft);
+	overflow-wrap: anywhere;
+}
+
+.lead-title {
+	font-weight: 600;
+}
+
+.field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.field input:not([type="checkbox"]) {
+	width: 100%;
+	min-height: 44px;
+	padding: 8px 12px;
+	border: 1px solid var(--field-line);
+	border-radius: 10px;
+	background: var(--bg);
+}
+
+.field input[aria-invalid="true"] {
+	border-color: var(--error);
+}
+
+.consent {
+	flex-flow: row wrap;
+	align-items: flex-start;
+	column-gap: 10px;
+}
+
+.consent input {
+	flex: none;
+	width: 20px;
+	height: 20px;
+	margin-block-start: 12px;
+	accent-color: var(--wprag-color);
+}
+
+.consent label {
+	flex: 1;
+	min-width: 0;
+	min-height: 44px;
+	padding-block: 10px;
+}
+
+.consent .privacy {
+	display: flex;
+	align-items: center;
+	min-height: 44px;
+	margin-inline-start: 30px;
+	flex-basis: 100%;
+}
+
+.consent .field-error {
+	flex-basis: 100%;
+}
+
+.field-error {
+	color: var(--error);
+	font-size: 14px;
+}
+
+.field-error:empty,
+.lead .error:empty {
+	display: none;
+}
+
+.lead-buttons {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.lead-send,
+.lead-skip {
+	min-height: 44px;
+	padding: 0 18px;
+	border: 1px solid var(--field-line);
+	border-radius: 10px;
+	background: var(--bg);
+	font-weight: 600;
+}
+
+.lead-send {
+	background: var(--wprag-color);
+	color: var(--wprag-on-color);
+}
+
+.lead-buttons [aria-disabled="true"] {
+	cursor: default;
+	opacity: 0.45;
+}
+
 /* Composer */
 
-.notice:not(:empty) {
+.notice:not(:empty),
+.locked:not(:empty) {
 	flex: none;
 	padding: 8px 16px;
 	border-top: 1px solid var(--line);
@@ -318,6 +426,10 @@ code {
 	border-radius: 10px;
 	background: var(--bg);
 	resize: none;
+}
+
+.input:disabled {
+	opacity: 0.45;
 }
 
 .input::placeholder {

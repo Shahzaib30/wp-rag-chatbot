@@ -15,6 +15,21 @@ test( 'widget.js never turns text into markup', () => {
 	} );
 } );
 
+test( 'widget.js builds the chat request from the pass and the message only', () => {
+	const source = fs.readFileSync( path.join( assets, 'widget.js' ), 'utf8' );
+	// One request goes to the chat service, and nothing of the lead form is in it.
+	const calls = source.match( /request\( chatUrl, \{[\s\S]*?\} \);/g );
+	assert.equal( calls.length, 1 );
+	assert.equal( source.match( /\bchatUrl,/g ).length, 1 );
+	assert.deepEqual( calls[ 0 ].match( /body:.*$/gm ), [ 'body: JSON.stringify( { pass, message } ),' ] );
+} );
+
+test( 'widget.js stores only that a lead was sent or skipped', () => {
+	const source = fs.readFileSync( path.join( assets, 'widget.js' ), 'utf8' );
+	assert.deepEqual( source.match( /state\.lead = [^;]*;/g ), [ 'state.lead = outcome;' ] );
+	assert.deepEqual( source.match( /endLead\( '[a-z]+' \)/g ).sort(), [ "endLead( 'sent' )", "endLead( 'skipped' )" ] );
+} );
+
 test( 'widget.css loads nothing from elsewhere', () => {
 	const source = fs.readFileSync( path.join( assets, 'widget.css' ), 'utf8' );
 	assert.doesNotMatch( source, /url\(|@import|@font-face|https?:/ );

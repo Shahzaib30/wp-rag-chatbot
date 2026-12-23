@@ -178,6 +178,14 @@ class WPRAG_Widget_Test extends WPRAG_TestCase {
 		}
 	}
 
+	public function test_the_lead_form_has_its_texts() {
+		$strings = $this->config()['strings'];
+
+		foreach ( array( 'title', 'name', 'email', 'consent', 'send', 'skip', 'thanks', 'locked', 'name_error', 'email_error', 'consent_error', 'failed' ) as $text ) {
+			$this->assertNotEmpty( $strings[ 'lead_' . $text ] ?? '', $text );
+		}
+	}
+
 	public function test_every_string_the_script_uses_is_sent_and_no_other() {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- A local file.
 		$source = file_get_contents( WPRAG_DIR . 'assets/widget.js' );
