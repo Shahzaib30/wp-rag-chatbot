@@ -20,6 +20,7 @@ final class Plugin {
 	public static function boot(): void {
 		Schema::maybe_upgrade();
 		Admin::register();
+		Rest::register();
 		Post_Watcher::register();
 	}
 }
