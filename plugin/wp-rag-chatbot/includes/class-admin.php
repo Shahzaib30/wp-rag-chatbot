@@ -49,6 +49,10 @@ final class Admin {
 		'rejected',
 		'locked',
 		'render_failed',
+		'render_interrupted',
+		'incomplete_list',
+		'wprag_queue_failed',
+		'wprag_database_error',
 		'wprag_unreachable',
 		'wprag_bad_response',
 		'wprag_bad_request',
@@ -66,6 +70,11 @@ final class Admin {
 	 * The most characters of a title or a reason from the backend that are passed on.
 	 */
 	private const MAX_TEXT = 200;
+
+	/**
+	 * The most failed rows of the queue that are listed.
+	 */
+	private const LISTED = 50;
 
 	/**
 	 * Registers the hooks. Nothing is translated here: it is too early.
@@ -110,7 +119,8 @@ final class Admin {
 		}
 
 		wp_enqueue_style( self::HANDLE, plugins_url( 'admin/settings.css', WPRAG_FILE ), array(), WPRAG_VERSION );
-		wp_enqueue_script( self::HANDLE, plugins_url( 'admin/settings.js', WPRAG_FILE ), array(), WPRAG_VERSION, true );
+		wp_enqueue_script( 'wprag-index-loop', plugins_url( 'admin/index-loop.js', WPRAG_FILE ), array(), WPRAG_VERSION, true );
+		wp_enqueue_script( self::HANDLE, plugins_url( 'admin/settings.js', WPRAG_FILE ), array( 'wprag-index-loop' ), WPRAG_VERSION, true );
 		wp_localize_script(
 			self::HANDLE,
 			'wpragAdmin',
@@ -147,12 +157,16 @@ final class Admin {
 			'internal_error'       => __( 'The chat service had an internal error. Try again later.', 'wp-rag-chatbot' ),
 			'locked'               => __( 'Another indexing run is at work. Waiting for it.', 'wp-rag-chatbot' ),
 			'render_failed'        => __( 'The page could not be rendered. A block, shortcode or plugin on it failed.', 'wp-rag-chatbot' ),
+			'render_interrupted'   => __( 'Rendering stopped the indexing run on this page. A block, shortcode or plugin on it may be at fault.', 'wp-rag-chatbot' ),
+			'incomplete_list'      => __( 'The site\'s page list could not be confirmed, so nothing was removed from the chat service. Run the index again.', 'wp-rag-chatbot' ),
+			'wprag_queue_failed'   => __( 'The pages could not be queued. Please try again.', 'wp-rag-chatbot' ),
+			'wprag_database_error' => __( 'The site\'s database did not answer. This will be tried again.', 'wp-rag-chatbot' ),
 			'missing_fields'       => __( 'The page lacks something the chat service needs, such as a title or content.', 'wp-rag-chatbot' ),
 			'url_not_allowed'      => __( 'The page\'s address is not one the chat service accepts for this site.', 'wp-rag-chatbot' ),
 			'rejected'             => __( 'The chat service refused the page.', 'wp-rag-chatbot' ),
 			'stuck_deletes'        => __( 'Some removed pages could not yet be removed from the chat service. This will be retried.', 'wp-rag-chatbot' ),
 			default                => __( 'The chat service reported a problem. Try again later.', 'wp-rag-chatbot' ),
-		};
+		};//end match
 	}
 
 	/**
@@ -258,7 +272,14 @@ final class Admin {
 			return new \WP_Error( 'wprag_not_configured', self::message_for( 'wprag_not_configured' ) );
 		}
 
-		return array( 'queued' => Indexer::start_full_run() );
+		$queued = Indexer::start_full_run();
+		if ( is_wp_error( $queued ) ) {
+			$code = self::known_code( (string) $queued->get_error_code() );
+
+			return new \WP_Error( $code, self::message_for( $code ) );
+		}
+
+		return array( 'queued' => $queued );
 	}
 
 	/**
@@ -313,7 +334,11 @@ final class Admin {
 			);
 		}
 
-		$status['failures'] = self::failures( $errors );
+		$status['failures']      = self::failures( $errors );
+		$status['failures_note'] = $status['counts']['failed'] > self::LISTED
+			/* translators: 1: failed pages listed, 2: failed pages in all. */
+			? sprintf( __( 'Showing %1$s of %2$s', 'wp-rag-chatbot' ), number_format_i18n( self::LISTED ), number_format_i18n( $status['counts']['failed'] ) )
+			: '';
 
 		return $status;
 	}
@@ -332,16 +357,18 @@ final class Admin {
 				$retried = 1;
 			}
 		} else {
-			$local   = array_map( 'intval', array_column( Queue::failed(), 'post_id' ) );
-			$retried = Queue::retry_failed();
+			// What only the backend failed comes first: queuing it takes it out of the failed rows, so that
+			// nothing is queued or counted twice.
+			$retried = 0;
 			$backend = self::backend_status();
-			foreach ( is_wp_error( $backend ) ? array() : $backend['errors'] as $error ) {
-				$id = $error['post_id'];
-				if ( $id && ! in_array( $id, $local, true ) && Queue::has( $id ) ) {
+			$ids     = is_wp_error( $backend ) ? array() : array_column( $backend['errors'], 'post_id' );
+			foreach ( array_unique( array_filter( $ids ) ) as $id ) {
+				if ( Queue::has( $id ) ) {
 					Post_Watcher::sync( $id );
 					++$retried;
 				}
 			}
+			$retried += Queue::retry_failed();
 		}
 
 		return array(
@@ -511,7 +538,9 @@ final class Admin {
 		$text = is_scalar( $value ) ? (string) $value : '';
 		$key  = Options::api_key();
 		if ( '' !== $key ) {
-			$text = str_replace( $key, '...', $text );
+			// The whole key, and the secret in case it was echoed without the rest.
+			$parts = Api_Key::parse( $key );
+			$text  = str_replace( array_filter( array( $key, $parts['secret'] ?? '' ) ), '...', $text );
 		}
 
 		return mb_substr( wp_check_invalid_utf8( $text, true ), 0, self::MAX_TEXT, 'UTF-8' );
@@ -526,7 +555,7 @@ final class Admin {
 	private static function failures( array $errors ): array {
 		$rows = array();
 
-		foreach ( Queue::failed() as $row ) {
+		foreach ( Queue::failed( self::LISTED ) as $row ) {
 			$code   = (string) $row->last_error;
 			$reason = $code;
 			if ( in_array( $code, self::CODES, true ) ) {
@@ -593,6 +622,7 @@ final class Admin {
 			'never'          => __( 'never', 'wp-rag-chatbot' ),
 			'retry'          => __( 'Retry', 'wp-rag-chatbot' ),
 			'stopped'        => __( 'Stopped after 10 errors in a row. Reload the page to try again.', 'wp-rag-chatbot' ),
+			'stalled'        => __( 'The chat service has not confirmed the end of the run yet. It will be retried in the background.', 'wp-rag-chatbot' ),
 			'requestFailed'  => __( 'The request failed. Reload the page and try again.', 'wp-rag-chatbot' ),
 		);
 	}
@@ -799,7 +829,8 @@ final class Admin {
 	 */
 	private static function render_index_controls(): void {
 		echo '<tr><th scope="row">' . esc_html__( 'Index', 'wp-rag-chatbot' ) . '</th><td id="wprag-index"';
-		echo ' data-configured="' . ( Options::is_configured() ? '1' : '0' ) . '">';
+		echo ' data-configured="' . ( Options::is_configured() ? '1' : '0' ) . '"';
+		echo ' data-run-open="' . ( self::run_open() ? '1' : '0' ) . '">';
 		echo '<button type="button" class="button button-secondary" id="wprag-index-start"';
 		disabled( Options::is_configured(), false );
 		echo '>' . esc_html__( 'Index my site', 'wp-rag-chatbot' ) . '</button>';
@@ -819,7 +850,8 @@ final class Admin {
 		echo '<p><button type="button" class="button" id="wprag-index-retry-all">' . esc_html__( 'Retry all', 'wp-rag-chatbot' ) . '</button></p>';
 		echo '<table class="widefat striped"><thead><tr><th scope="col">' . esc_html__( 'Page', 'wp-rag-chatbot' ) . '</th>';
 		echo '<th scope="col">' . esc_html__( 'Reason', 'wp-rag-chatbot' ) . '</th>';
-		echo '<th scope="col"><span class="screen-reader-text">' . esc_html__( 'Action', 'wp-rag-chatbot' ) . '</span></th></tr></thead><tbody></tbody></table></div>';
+		echo '<th scope="col"><span class="screen-reader-text">' . esc_html__( 'Action', 'wp-rag-chatbot' ) . '</span></th></tr></thead><tbody></tbody></table>';
+		echo '<p id="wprag-index-failures-note" class="description"></p></div>';
 		echo '</td></tr>';
 	}
 

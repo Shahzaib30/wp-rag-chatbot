@@ -3,13 +3,11 @@
 	'use strict';
 
 	const config = window.wpragAdmin;
+	const loop = window.WPRAGLoop;
 	const form = document.getElementById( 'wprag-settings-form' );
-	if ( ! config || ! form ) {
+	if ( ! config || ! loop || ! form ) {
 		return;
 	}
-
-	const RETRY_DELAY = 5000;
-	const MAX_ERRORS = 10;
 
 	// Calls one of the plugin's AJAX actions and resolves to its JSON answer.
 	async function request( action, data = {} ) {
@@ -83,26 +81,15 @@
 		const retryAll = byId( 'retry-all' );
 		const failures = byId( 'failures' );
 		const lastError = byId( 'last-error' );
-		let runOpen = false;
+		let runOpen = panel.dataset.runOpen === '1';
+		// True while the number of pages queued is to stay in place of the progress.
+		let holdProgress = false;
 		let pending = 0;
 		let waiting = 0;
 		let running = false;
 		let following = false;
 
 		const sleep = ( ms ) => new Promise( ( resolve ) => setTimeout( resolve, ms ) );
-
-		function visible() {
-			return new Promise( ( resolve ) => {
-				const check = () => {
-					if ( ! document.hidden ) {
-						document.removeEventListener( 'visibilitychange', check );
-						resolve();
-					}
-				};
-				document.addEventListener( 'visibilitychange', check );
-				check();
-			} );
-		}
 
 		// Resolves to the data of a successful answer. Otherwise it throws the server's text, or a general one.
 		async function call( action, data ) {
@@ -122,7 +109,9 @@
 		function showCounts( counts ) {
 			pending = counts.pending;
 			const total = counts.sent + counts.pending + counts.failed;
-			byId( 'progress' ).textContent = total ? format( config.i18n.progress, counts.sent, total ) : '';
+			if ( ! holdProgress ) {
+				byId( 'progress' ).textContent = total ? format( config.i18n.progress, counts.sent, total ) : '';
+			}
 			byId( 'local' ).textContent = format( config.i18n.local, counts.pending, counts.failed );
 			byId( 'stuck' ).hidden = ! counts.stuck_deletes;
 		}
@@ -157,7 +146,9 @@
 			showCounts( status.counts );
 
 			const backend = status.backend;
-			waiting = backend.error ? 0 : backend.waiting;
+			// An answer without counts says nothing about what is waiting.
+			waiting = backend.error ? waiting : backend.waiting;
+			byId( 'failures-note' ).textContent = status.failures_note;
 			byId( 'backend' ).textContent = backend.error
 				? status.backend_message
 				: format( config.i18n.backend, backend.indexed, backend.waiting, backend.failed );
@@ -170,11 +161,17 @@
 			failures.querySelector( 'tbody' ).replaceChildren( ...status.failures.map( row ) );
 		}
 
+		// Resolves to false when the status, or the backend's part of it, could not be had.
 		async function refresh() {
 			try {
-				show( await call( 'wprag_index_status' ) );
+				const status = await call( 'wprag_index_status' );
+				show( status );
+
+				return ! status.backend.error;
 			} catch ( error ) {
 				message.textContent = error.message;
+
+				return false;
 			}
 		}
 
@@ -185,46 +182,45 @@
 			if ( running ) {
 				return;
 			}
+			if ( ! hasWork() ) {
+				follow();
+				return;
+			}
 			running = true;
 
 			let errors = 0;
 			let refreshed = Date.now();
-			while ( hasWork() ) {
-				await visible();
+			for ( ;; ) {
+				await loop.whenVisible( document );
 
-				let pause = true;
+				let tick = null;
+				let failure = '';
 				try {
-					const result = await call( 'wprag_index_tick' );
-					runOpen = result.run_open;
-					showCounts( result.counts );
-
-					// A batch that moved nothing, as when all rows wait to be retried, must not be asked for at once.
-					const progressed = result.sent + result.failed > 0;
-					pause = result.error !== null || ! progressed;
-					message.textContent = result.message;
-					if ( result.error !== null && result.error !== 'locked' ) {
-						errors++;
-					} else if ( progressed ) {
-						errors = 0;
-					}
+					tick = await call( 'wprag_index_tick' );
 				} catch ( error ) {
-					message.textContent = error.message;
-					errors++;
+					failure = error.message;
+				}
+				holdProgress = false;
+				if ( tick ) {
+					runOpen = tick.run_open;
+					showCounts( tick.counts );
 				}
 
-				if ( errors >= MAX_ERRORS ) {
+				const next = loop.afterTick( errors, tick );
+				errors = next.errors;
+				message.textContent = next.stalled ? config.i18n.stalled : tick?.message ?? failure;
+				if ( next.stop === 'errors' ) {
 					message.textContent = config.i18n.stopped;
+				}
+				if ( next.stop ) {
 					break;
 				}
-				if ( ! hasWork() ) {
-					break;
-				}
-				if ( Date.now() - refreshed >= RETRY_DELAY * 2 ) {
+				if ( Date.now() - refreshed >= loop.RETRY_DELAY * 2 ) {
 					await refresh();
 					refreshed = Date.now();
 				}
-				if ( pause ) {
-					await sleep( RETRY_DELAY );
+				if ( next.delay ) {
+					await sleep( next.delay );
 				}
 			}
 
@@ -233,16 +229,22 @@
 			follow();
 		}
 
-		// The backend indexes what it took on its own time; follow it until it is done.
+		// The backend indexes what it took on its own time; watch it for a while.
 		async function follow() {
-			if ( following ) {
+			if ( following || waiting <= 0 ) {
 				return;
 			}
 			following = true;
-			while ( ! running && waiting > 0 ) {
-				await sleep( RETRY_DELAY );
-				await visible();
-				await refresh();
+			const watch = loop.createFollow( waiting );
+			while ( ! running ) {
+				await sleep( loop.RETRY_DELAY );
+				await loop.whenVisible( document );
+				const from = Date.now();
+				const ok = await refresh();
+				// Time in a hidden tab does not count.
+				if ( watch.step( { ok, waiting, elapsed: loop.RETRY_DELAY + Date.now() - from } ) ) {
+					break;
+				}
 			}
 			following = false;
 		}
@@ -270,10 +272,14 @@
 			try {
 				const result = await call( 'wprag_index_start' );
 				byId( 'progress' ).textContent = format( config.i18n.queued, result.queued );
+				holdProgress = true;
+				runOpen = true;
 				await refresh();
 				run();
 			} catch ( error ) {
 				byId( 'progress' ).textContent = '';
+				// A failed start closes any run that was open.
+				await refresh();
 				message.textContent = error.message;
 			}
 			start.disabled = false;

@@ -509,6 +509,110 @@ class WPRAG_Admin_Index_Test extends WPRAG_TestCase {
 		$this->assertStringNotContainsString( 'cdcd', implode( '', $answers ) );
 	}
 
+	public function test_start_reports_that_the_pages_could_not_be_queued() {
+		global $wpdb;
+
+		$this->make_posts( 1 );
+		$break = static function ( $query ) {
+			return str_contains( $query, "SELECT ID, 'upsert'" ) ? 'BROKEN' : $query;
+		};
+		add_filter( 'query', $break );
+		$suppressed = $wpdb->suppress_errors();
+
+		$result = $this->call_ajax( 'ajax_index_start' );
+
+		$wpdb->suppress_errors( $suppressed );
+		remove_filter( 'query', $break );
+		$this->assertFalse( $result['success'] );
+		$this->assertSame(
+			array(
+				'code'    => 'wprag_queue_failed',
+				'message' => 'The pages could not be queued. Please try again.',
+			),
+			$result['data']
+		);
+	}
+
+	public function test_the_indexer_codes_have_their_own_texts() {
+		$codes    = array( 'incomplete_list', 'wprag_queue_failed', 'render_interrupted', 'wprag_database_error', 'wprag_error' );
+		$messages = array_map( array( Admin::class, 'message_for' ), $codes );
+
+		$this->assertSame( $messages, array_unique( $messages ) );
+		$this->assertSame( "The site's page list could not be confirmed, so nothing was removed from the chat service. Run the index again.", $messages[0] );
+
+		update_option( 'wprag_last_index_error', 'incomplete_list' );
+		$this->assertSame(
+			array(
+				'code'    => 'incomplete_list',
+				'message' => $messages[0],
+			),
+			Admin::index_status()['last_error']
+		);
+	}
+
+	public function test_the_secret_alone_is_taken_out_of_the_backend_s_texts() {
+		$secret                 = str_repeat( 'cd', 32 );
+		$this->status['errors'] = array(
+			array(
+				'id'    => 'x',
+				'title' => 'T ' . $secret,
+				'error' => 'bad token ' . $secret,
+			),
+		);
+
+		$this->assertStringNotContainsString( 'cdcd', wp_json_encode( Admin::index_status() ) );
+	}
+
+	public function test_more_than_50_failures_are_announced_and_retried_once_each() {
+		$ids = $this->make_posts( 51 );
+		foreach ( $ids as $id ) {
+			Queue::enqueue( $id, 'upsert' );
+		}
+		foreach ( Queue::due( 100 ) as $row ) {
+			Queue::mark_failed( $row, 'render_failed' );
+		}
+		$listed                 = array_map( 'intval', wp_list_pluck( Queue::failed(), 'post_id' ) );
+		$unlisted               = array_values( array_diff( $ids, $listed ) )[0];
+		$this->status['errors'] = array(
+			array(
+				'id'    => (string) $unlisted,
+				'title' => 'a',
+				'error' => 'x',
+			),
+			array(
+				'id'    => (string) $listed[0],
+				'title' => 'b',
+				'error' => 'x',
+			),
+		);
+
+		$status = Admin::index_status();
+		$this->assertSame( 'Showing 50 of 51', $status['failures_note'] );
+
+		$this->assertSame( 51, Admin::index_retry()['retried'] );
+		$this->assertSame( 51, Queue::counts()['pending'] );
+		$this->assertSame( '', Admin::index_status()['failures_note'] );
+	}
+
+	public function test_the_page_says_whether_a_run_is_open() {
+		$this->assertStringContainsString( 'data-run-open="0"', $this->page() );
+
+		Admin::index_start();
+
+		$this->assertStringContainsString( 'data-run-open="1"', $this->page() );
+		$this->assertStringContainsString( 'id="wprag-index-failures-note"', $this->page() );
+	}
+
+	public function test_the_loop_s_rules_load_before_the_page_s_script() {
+		unset( $GLOBALS['wp_scripts'] );
+
+		Admin::enqueue( 'toplevel_page_wprag' );
+
+		$this->assertTrue( wp_script_is( 'wprag-index-loop' ) );
+		$this->assertContains( 'wprag-index-loop', wp_scripts()->registered['wprag-settings']->deps );
+		unset( $GLOBALS['wp_scripts'], $GLOBALS['wp_styles'] );
+	}
+
 	public function test_the_page_has_the_index_controls() {
 		$page = $this->page();
 
