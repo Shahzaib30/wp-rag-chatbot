@@ -7,14 +7,14 @@ from alembic import command
 from alembic.config import Config
 from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from wprag.api.admin import issue_key
 from wprag.api.app import create_app
 from wprag.config import Settings, get_settings
-from wprag.db import dispose_engine, system_session
-from wprag.models import Base, Site
+from wprag.db import dispose_engine, system_session, tenant_session
+from wprag.models import EMBEDDING_DIMENSIONS, Base, Chunk, Document, Site
 
 BACKEND = Path(__file__).resolve().parents[1]
 DB_AT = "127.0.0.1:54329/wprag_test"
@@ -84,6 +84,21 @@ def auth(key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"}
 
 
+def doc(i, **overrides) -> dict:
+    """A document as the plugin sends it."""
+    return {
+        "id": str(i),
+        "action": "upsert",
+        "title": f"T{i}",
+        "url": f"https://shop.test/p{i}",
+        "type": "page",
+        "language": "en",
+        "modified": "2026-12-01T10:00:00Z",
+        "html": "<p>hi</p>",
+        **overrides,
+    }
+
+
 @pytest.fixture
 def app(settings, clean_db):
     return create_app(settings, LoadedService(), LoadedService(), LoadedService())
@@ -99,6 +114,45 @@ async def client(app):
 async def site_with_key(make_site) -> tuple[Site, str]:
     site = await make_site(allowed_origins=["https://shop.test"])
     return site, await issue_key(site.id)
+
+
+@pytest.fixture
+async def other_site_with_key(make_site) -> tuple[Site, str]:
+    site = await make_site(name="Other site", allowed_origins=["https://other.test"])
+    return site, await issue_key(site.id)
+
+
+@pytest.fixture
+def indexed_document(clean_db):
+    """Inserts a document and its chunk directly, as the worker would leave them."""
+
+    async def _indexed_document(site: Site, external_id: str, html: str = "<p>hi</p>") -> Document:
+        document = Document(
+            site_id=site.id,
+            external_id=external_id,
+            title=f"T{external_id}",
+            url=f"{site.allowed_origins[0]}/p{external_id}",
+            status="indexed",
+            indexed_at=func.now(),
+        )
+        async with tenant_session(site.id) as s:
+            s.add(document)
+            await s.flush()
+            await s.refresh(document)  # indexed_at was computed by the database
+            s.add(
+                Chunk(
+                    site_id=site.id,
+                    document_id=document.id,
+                    ordinal=0,
+                    text=html,
+                    # Equal components that make a unit vector.
+                    embedding=[EMBEDDING_DIMENSIONS**-0.5] * EMBEDDING_DIMENSIONS,
+                    embedding_model="fake",
+                )
+            )
+        return document
+
+    return _indexed_document
 
 
 @pytest.fixture
