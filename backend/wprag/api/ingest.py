@@ -132,12 +132,13 @@ async def finish(caller: Caller, body: Annotated[ValidIds, _body_of(ValidIds)]):
     # One array parameter: a statement takes too few parameters to list every id.
     valid = literal(body.valid_ids, ARRAY(Text))
     async with tenant_session(caller.site.id) as s:
-        # Queued pages that are gone must not be indexed afterwards, with a document yet or not.
+        # Pages that are gone must not be indexed afterwards, with a document yet or not. The worker
+        # writes nothing for a job marked done, also one it is already running.
         await s.execute(
             update(IngestJob)
             .where(
                 IngestJob.site_id == caller.site.id,
-                IngestJob.status == "queued",
+                IngestJob.status.in_(("queued", "running")),
                 IngestJob.action == "upsert",
                 IngestJob.external_id != all_(valid),
             )

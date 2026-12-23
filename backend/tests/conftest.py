@@ -14,6 +14,9 @@ from wprag.api.admin import issue_key
 from wprag.api.app import create_app
 from wprag.config import Settings, get_settings
 from wprag.db import dispose_engine, system_session, tenant_session
+from wprag.ingest.worker import run_one_job
+from wprag.ml.embedder import FakeEmbedder
+from wprag.ml.reranker import FakeReranker
 from wprag.models import EMBEDDING_DIMENSIONS, Base, Chunk, Document, Site
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -75,7 +78,7 @@ def make_site(clean_db):
 
 
 class LoadedService:
-    """Stands in for the embedder, reranker and chat model until they exist."""
+    """Stands in for the chat model until it exists."""
 
     loaded = True
 
@@ -100,8 +103,40 @@ def doc(i, **overrides) -> dict:
 
 
 @pytest.fixture
-def app(settings, clean_db):
-    return create_app(settings, LoadedService(), LoadedService(), LoadedService())
+def fake_embedder() -> FakeEmbedder:
+    return FakeEmbedder()
+
+
+@pytest.fixture
+def fake_reranker() -> FakeReranker:
+    return FakeReranker()
+
+
+class FailingEmbedder(FakeEmbedder):
+    async def embed_passages(self, texts):
+        # A real error can quote the text it choked on.
+        raise RuntimeError(f"cannot embed {texts}")
+
+
+@pytest.fixture
+def failing_embedder() -> FakeEmbedder:
+    return FailingEmbedder()
+
+
+@pytest.fixture
+def drain_jobs(fake_embedder):
+    """Runs the worker until no job is due, with another embedder if one is given."""
+
+    async def _drain_jobs(embedder=fake_embedder) -> None:
+        while await run_one_job(embedder):
+            pass
+
+    return _drain_jobs
+
+
+@pytest.fixture
+def app(settings, clean_db, fake_embedder, fake_reranker):
+    return create_app(settings, fake_embedder, fake_reranker, LoadedService())
 
 
 @pytest.fixture

@@ -103,6 +103,11 @@ TABLES = (
         updated_at {NOW}
     )
     """,
+    # Only unfinished jobs are looked for, and the finished ones pile up.
+    """
+    CREATE INDEX ingest_jobs_open_idx ON ingest_jobs (site_id, external_id, id)
+    WHERE status IN ('queued', 'running')
+    """,
     f"""
     CREATE TABLE conversations (
         {UUID_PK},
@@ -151,21 +156,43 @@ TABLES = (
 )
 
 # SECURITY DEFINER runs it as the owner, so the worker can find a job before it knows the site.
-# The owner must be a superuser or have BYPASSRLS, because row-level security is forced.
+# The owner must be a superuser or have BYPASSRLS, because row-level security is forced. Without
+# either the queue would look empty for ever, so the function refuses instead.
+# A job left running for 10 minutes is taken to be abandoned. A page's jobs run in id order:
+# none is claimed while an older one is running or still to be retried.
 CLAIM_INGEST_JOB = """
 CREATE FUNCTION claim_ingest_job() RETURNS TABLE (id bigint, site_id uuid)
-LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_roles
+        WHERE rolname = current_user AND (rolsuper OR rolbypassrls)
+    ) THEN
+        RAISE EXCEPTION 'claim_ingest_job() is owned by %, which is neither a superuser '
+            'nor has BYPASSRLS, so it cannot see any job', current_user;
+    END IF;
+
+    RETURN QUERY
     UPDATE public.ingest_jobs AS job
     SET status = 'running', attempts = job.attempts + 1, updated_at = now()
     WHERE job.id = (
-        SELECT queued.id FROM public.ingest_jobs AS queued
-        WHERE queued.status = 'queued' AND queued.run_after <= now()
-        ORDER BY queued.id
+        SELECT due.id FROM public.ingest_jobs AS due
+        WHERE (
+            (due.status = 'queued' AND due.run_after <= now())
+            OR (due.status = 'running' AND due.updated_at < now() - interval '10 minutes')
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM public.ingest_jobs AS older
+            WHERE older.site_id = due.site_id AND older.external_id = due.external_id
+                AND older.id < due.id AND older.status IN ('queued', 'running')
+        )
+        ORDER BY due.id
         FOR UPDATE SKIP LOCKED
         LIMIT 1
     )
-    RETURNING job.id, job.site_id
+    RETURNING job.id, job.site_id;
+END
 $$
 """
 

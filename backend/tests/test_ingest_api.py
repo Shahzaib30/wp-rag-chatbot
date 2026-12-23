@@ -249,18 +249,24 @@ async def test_finish_removes_unlisted_documents(client, site_with_key, indexed_
         assert await s.scalar(select(func.count()).select_from(Chunk)) == 1
 
 
-async def test_finish_marks_unlisted_queued_upserts_done(client, site_with_key):
+async def test_finish_marks_unlisted_upserts_done(client, site_with_key):
     site, key = site_with_key
     await add(site, job(site, "1"))
     await add(site, job(site, "2"))  # no document yet: it must not be indexed afterwards
     await add(site, job(site, "3", action="delete"))
-    await add(site, job(site, "4", status="running"))
+    await add(site, job(site, "4", status="running"))  # the worker must not write it either
+    await add(site, job(site, "1", status="running"))
+    await add(site, job(site, "5", action="delete", status="running"))
+    await add(site, job(site, "6", status="failed"))
     assert (await finish(client, key, ["1"])).json() == {"removed": 0}
     assert [(j.external_id, j.status) for j in await jobs(site)] == [
         ("1", "queued"),
         ("2", "done"),
         ("3", "queued"),
-        ("4", "running"),
+        ("4", "done"),
+        ("1", "running"),
+        ("5", "running"),
+        ("6", "failed"),
     ]
 
 
