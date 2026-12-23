@@ -6,9 +6,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from cryptography.fernet import Fernet
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from wprag.api.admin import issue_key
+from wprag.api.app import create_app
 from wprag.config import Settings, get_settings
 from wprag.db import dispose_engine, system_session
 from wprag.models import Base, Site
@@ -69,3 +72,35 @@ def make_site(clean_db):
         return site
 
     return _make_site
+
+
+class LoadedService:
+    """Stands in for the embedder, reranker and chat model until they exist."""
+
+    loaded = True
+
+
+def auth(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
+
+
+@pytest.fixture
+def app(settings, clean_db):
+    return create_app(settings, LoadedService(), LoadedService(), LoadedService())
+
+
+@pytest.fixture
+async def client(app):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+
+
+@pytest.fixture
+async def site_with_key(make_site) -> tuple[Site, str]:
+    site = await make_site(allowed_origins=["https://shop.test"])
+    return site, await issue_key(site.id)
+
+
+@pytest.fixture
+def operator_headers(settings) -> dict[str, str]:
+    return auth(settings.operator_token)
