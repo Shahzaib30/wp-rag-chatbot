@@ -1,6 +1,6 @@
 import pytest
 
-from wprag.ingest.chunk import Chunk, chunk_blocks, count_tokens
+from wprag.ingest.chunk import Chunk, TooManyChunks, chunk_blocks, count_tokens
 from wprag.ingest.clean import Block
 
 
@@ -62,6 +62,26 @@ def test_character_cap_splits_on_whitespace():
     chunks = chunk_blocks([Block((), source)])
     assert all(len(c.text) <= 4000 for c in chunks)
     assert " ".join(c.text for c in chunks) == source
+
+
+def test_more_chunks_than_the_limit_is_refused():
+    blocks = [Block((f"h{i}",), "x") for i in range(4)]
+    assert len(chunk_blocks(blocks, max_chunks=4)) == 4
+    with pytest.raises(TooManyChunks):
+        chunk_blocks(blocks, max_chunks=3)
+
+
+@pytest.mark.parametrize("text", [words(100), "x" * 20_000], ids=["tokens", "characters"])
+def test_one_long_block_over_the_limit_is_refused(text):
+    with pytest.raises(TooManyChunks):
+        chunk_blocks([Block((), text)], max_tokens=10, overlap=2, max_chunks=3)
+
+
+def test_default_chunk_limit_is_2000():
+    blocks = [Block((f"h{i}",), "x") for i in range(2001)]
+    assert len(chunk_blocks(blocks[:2000])) == 2000
+    with pytest.raises(TooManyChunks):
+        chunk_blocks(blocks)
 
 
 def test_no_blocks():

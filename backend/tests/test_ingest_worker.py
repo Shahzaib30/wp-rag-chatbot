@@ -250,6 +250,19 @@ async def test_page_that_cannot_be_cleaned_fails_off_the_event_loop(
     assert fake_embedder.calls == 0
 
 
+async def test_page_with_too_many_chunks_fails(client, site_with_key, drain_jobs, fake_embedder):
+    site, key = site_with_key
+    html = "".join(f"<h2>{i}</h2>x" for i in range(2001))
+    await ingest(client, key, doc("1", html=html))
+    for _ in range(3):
+        await set_jobs(site, run_after=func.now())
+        await drain_jobs()
+    [job], [d] = await jobs(site), await documents(site)
+    assert (job.status, d.status) == ("failed", "failed")
+    assert d.error == job.error == "cleaning failed (too_many_chunks)"
+    assert fake_embedder.calls == 0 and await chunks(site) == []
+
+
 async def test_failed_reindex_keeps_old_chunks(
     client, site_with_key, drain_jobs, failing_embedder, fake_embedder
 ):

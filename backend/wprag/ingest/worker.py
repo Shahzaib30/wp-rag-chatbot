@@ -56,7 +56,8 @@ def _stage(name: str):
     try:
         yield
     except Exception as error:
-        raise _StageFailed(f"{name} failed ({type(error).__name__})") from error
+        category = getattr(error, "category", type(error).__name__)
+        raise _StageFailed(f"{name} failed ({category})") from error
 
 
 def passage_text(title: str, heading_path: str, text: str) -> str:

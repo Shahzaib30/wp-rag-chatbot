@@ -1,4 +1,7 @@
+import io
+import resource
 import time
+import tracemalloc
 
 import pytest
 
@@ -17,11 +20,30 @@ def test_removes_non_content():
 
 @pytest.mark.parametrize(
     "tag",
-    ["noscript", "template", "header", "footer", "aside", "iframe", "svg", "button", "select"],
+    [
+        "noscript",
+        "template",
+        "header",
+        "footer",
+        "aside",
+        "iframe",
+        "svg",
+        "button",
+        "select",
+        "noembed",
+        "noframes",
+        "datalist",
+    ],
 )
 def test_removes_every_non_content_tag(tag):
     html = f"<p>Keep</p><{tag}>drop</{tag}><p>me</p>"
     assert [b.text for b in clean_html(html)] == ["Keep me"]
+
+
+@pytest.mark.parametrize("tag", ["noframes", "noembed", "datalist"])
+def test_unrendered_wrapper_hides_markup_inside_it(tag):
+    html = f"<p>Shown</p><{tag}><p style=display:none>SECRET</p></{tag}>"
+    assert clean_html(html) == [Block((), "Shown")]
 
 
 def test_removes_document_title():
@@ -256,6 +278,56 @@ def test_parser_process_that_cannot_run_is_reported_without_the_page(monkeypatch
     with pytest.raises(CleanError) as raised:
         clean_html("<p>private words</p>")
     assert str(raised.value) == "parser process failed (FileNotFoundError)"
+
+
+def long_headings_then_sections(size: int, section) -> str:
+    """Five 200-character headings, then small <h6> sections up to the size."""
+    top = "".join(f"<h{n}>{'x' * 200}</h{n}>" for n in range(1, 6))
+    count = size // len(section(0))
+    return top + "".join(section(i) for i in range(count))
+
+
+@pytest.mark.parametrize(
+    "section",
+    [lambda i: "<h6>s</h6>x", lambda i: f"<h6>{i:06d}</h6>x"],
+    ids=["same heading", "distinct headings"],
+)
+def test_repeated_long_headings_do_not_fill_the_callers_memory(section):
+    html = long_headings_then_sections(3_000_000, section)
+    tracemalloc.start()
+    try:
+        try:
+            clean_html(html)
+        except CleanError:
+            pass
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 200 * 1024**2
+
+
+def test_blocks_under_one_heading_path_share_it():
+    blocks = clean_html("<h1>A</h1>x<h2>B</h2>y<h2>B</h2>z")
+    assert [b.heading_path for b in blocks] == [("A",), ("A", "B"), ("A", "B")]
+    assert blocks[1].heading_path is blocks[2].heading_path
+
+
+def test_output_over_the_cap_is_refused():
+    with pytest.raises(CleanError) as raised:
+        clean._run_parser(b"<p>private words</p>" * 100, max_output=100)
+    assert str(raised.value) == "too_large"
+
+
+def test_parser_process_has_a_cpu_limit(monkeypatch):
+    limits = {}
+    monkeypatch.setattr(
+        clean.resource, "setrlimit", lambda kind, value: limits.update({kind: value})
+    )
+    monkeypatch.setattr(clean.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"<p>x</p>")))
+    monkeypatch.setattr(clean.sys, "stdout", io.TextIOWrapper(io.BytesIO()))
+    clean._child(clean._MEMORY)
+    assert limits[resource.RLIMIT_CPU] == (25, 25)
+    assert limits[resource.RLIMIT_AS] == (clean._MEMORY, clean._MEMORY)
 
 
 def test_two_megabyte_page_is_fast():

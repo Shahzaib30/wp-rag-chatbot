@@ -3,7 +3,7 @@
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import groupby, islice
 
 from wprag.ingest.clean import Block
 
@@ -12,6 +12,12 @@ _MAX_CHARS = 4000  # an unspaced run is one token, so tokens alone do not bound 
 _SPACE = re.compile(r"\s")
 # The lookbehind and possessive quantifiers keep a long run of dots from going quadratic.
 _SENTENCE_END = re.compile(r"""(?<![.!?…])[.!?…]++["'”’)\]]*+(?=\s)|[。！？]""")
+
+
+class TooManyChunks(Exception):
+    """The page would produce more chunks than are allowed."""
+
+    category = "too_many_chunks"
 
 
 @dataclass
@@ -25,20 +31,29 @@ def count_tokens(text: str) -> int:
     return len(_TOKEN.findall(text))
 
 
-def chunk_blocks(blocks: list[Block], max_tokens: int = 400, overlap: int = 60) -> list[Chunk]:
+def chunk_blocks(
+    blocks: list[Block], max_tokens: int = 400, overlap: int = 60, *, max_chunks: int = 2000
+) -> list[Chunk]:
     """Merge neighbouring blocks under the same heading, then split what is too long."""
     if not 0 <= overlap < max_tokens:
         raise ValueError("overlap must be at least 0 and smaller than max_tokens")
     chunks: list[Chunk] = []
     for path, group in groupby(blocks, key=lambda block: block.heading_path):
-        for piece in _split(" ".join(block.text for block in group), max_tokens, overlap):
+        text = " ".join(block.text for block in group)
+        for piece in _split(text, max_tokens, overlap, max_chunks * max_tokens):
             for text in _cap(piece):
+                if len(chunks) == max_chunks:
+                    raise TooManyChunks
                 chunks.append(Chunk(len(chunks), " > ".join(path), text))
     return chunks
 
 
-def _split(text: str, max_tokens: int, overlap: int) -> list[str]:
-    spans = [match.span() for match in _TOKEN.finditer(text)]
+def _split(text: str, max_tokens: int, overlap: int, most_tokens: int) -> list[str]:
+    # Stop early: more tokens than this cannot fit in the chunks allowed, and listing millions
+    # of them would take hundreds of megabytes.
+    spans = [match.span() for match in islice(_TOKEN.finditer(text), most_tokens + 1)]
+    if len(spans) > most_tokens:
+        raise TooManyChunks
     sentence_ends = {match.end() for match in _SENTENCE_END.finditer(text)}
     # A sentence break is only used in the later half of a window, so chunks do not get tiny.
     shortest = max(overlap, max_tokens // 2)

@@ -4,22 +4,26 @@ The HTML comes from customer sites and is untrusted. Anything a visitor would no
 elements, comments, invisible characters) is dropped, so it cannot carry instructions to the
 answering model.
 
-It is parsed in a child process with a time and a memory limit. Some small pages make any browser
-grade parser build gigabytes of nodes or run for minutes, and this way only that page fails.
+It is parsed in a child process with limits on time, memory and output. Some small pages make any
+browser grade parser build gigabytes of nodes or run for minutes, and this way only that page
+fails.
 """
 
 import json
 import re
 import resource
+import selectors
 import subprocess
 import sys
+import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass
 
 from selectolax.lexbor import LexborHTMLParser
 
 _REMOVED = frozenset(
-    "aside button footer form header iframe nav noscript "
+    "aside button datalist footer form header iframe nav noembed noframes noscript "
     "script select style svg template title".split()
 )
 _HEADINGS = {f"h{level}": level for level in range(1, 7)}
@@ -47,7 +51,9 @@ _NON_ASCII = re.compile(r"[^\x00-\x7f]")
 _MAX_HEADING = 200  # characters; every block and chunk under a heading carries a copy of it
 _MAX_DEPTH = 512  # levels, counting <html>; what is nested deeper is dropped
 _TIMEOUT = 20  # seconds for one page
+_CPU_SECONDS = 25  # ends a child left running because its parent was killed
 _MEMORY = 1024**3  # bytes of address space for one page
+_MAX_OUTPUT = 32 * 1024**2  # bytes the caller is willing to read back from the child
 
 
 @dataclass
@@ -66,42 +72,72 @@ def clean_html(html: str) -> list[Block]:
     Blocks while the child process runs, so async callers use a thread.
     """
     try:
-        child = subprocess.run(
-            # -I, and no environment: the parser has no use for the application's secrets.
-            [sys.executable, "-I", __file__, str(_MEMORY)],
-            # Lone surrogates can arrive through JSON and have no UTF-8 form.
-            input=html.encode("utf-8", "ignore"),
-            capture_output=True,
-            timeout=_TIMEOUT,
-            env={},
-            check=True,
-        )
-        result = json.loads(child.stdout)
-    except subprocess.TimeoutExpired:
-        raise CleanError("timed out") from None
+        # Lone surrogates can arrive through JSON and have no UTF-8 form.
+        result = json.loads(_run_parser(html.encode("utf-8", "ignore"), _MAX_OUTPUT))
+    except CleanError:
+        raise
     except Exception as error:
         raise CleanError(f"parser process failed ({type(error).__name__})") from None
     if "error" in result:
         raise CleanError(f"parsing failed ({result['error']})")
-    return [Block(tuple(path), text) for path, text in result["blocks"]]
+    # Each path arrives once, so the blocks under it share one copy of its headings.
+    paths = [tuple(path) for path in result["paths"]]
+    return [Block(paths[index], text) for index, text in result["blocks"]]
+
+
+def _run_parser(page: bytes, max_output: int) -> bytes:
+    """Run the child on a page and return what it wrote, reading no more than max_output."""
+    deadline = time.monotonic() + _TIMEOUT
+    output = bytearray()
+    # The page goes in as a file, so that only reading needs to watch the clock.
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(page)
+        stdin.seek(0)
+        # -I, and no environment: the parser has no use for the application's secrets.
+        command = [sys.executable, "-I", __file__, str(_MEMORY)]
+        with subprocess.Popen(
+            command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}
+        ) as child:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise CleanError("timed out")
+                        piece = child.stdout.read1(65536)
+                        if not piece:
+                            break
+                        output += piece
+                        if len(output) > max_output:
+                            raise CleanError("too_large")
+                if child.wait(max(deadline - time.monotonic(), 0)) != 0:
+                    raise CleanError(f"parser process failed (exit {child.returncode})")
+            finally:
+                child.kill()  # does nothing once the child has been waited for
+    return bytes(output)
 
 
 def _child(memory: int) -> None:
     """Read a page from stdin and write its blocks to stdout."""
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+    resource.setrlimit(resource.RLIMIT_CPU, (_CPU_SECONDS, _CPU_SECONDS))
     try:
-        result = {"blocks": _blocks(sys.stdin.buffer.read().decode())}
-        output = json.dumps(result)
+        paths, blocks = _blocks(sys.stdin.buffer.read().decode())
+        result = {"paths": paths, "blocks": blocks}
+        output = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
     except Exception as error:
-        output = json.dumps({"error": type(error).__name__})
-    sys.stdout.write(output)
+        output = json.dumps({"error": type(error).__name__}).encode()
+    sys.stdout.buffer.write(output)
 
 
-def _blocks(html: str) -> list[tuple[list[str], str]]:
+def _blocks(html: str) -> tuple[list[tuple[str, ...]], list[tuple[int, str]]]:
+    """The distinct heading paths, and each block as (index of its path, text)."""
     # Lexbor builds the same tree as a browser, so content stays inside the hidden element that
     # wraps it.
     root = LexborHTMLParser(html).root
-    blocks: list[tuple[list[str], str]] = []
+    paths: dict[tuple[str, ...], int] = {}
+    blocks: list[tuple[int, str]] = []
     headings: list[tuple[int, str]] = []
     body: list[str] = []
     title: list[str] | None = None  # collects text while inside a heading
@@ -110,7 +146,8 @@ def _blocks(html: str) -> list[tuple[list[str], str]]:
     def flush() -> None:
         text = _normalize("".join(body))
         if text:
-            blocks.append(([name for _, name in headings], text))
+            path = tuple(name for _, name in headings)
+            blocks.append((paths.setdefault(path, len(paths)), text))
         body.clear()
 
     # An explicit stack of (node, depth, closing), so nesting cannot overflow Python's.
@@ -147,7 +184,7 @@ def _blocks(html: str) -> list[tuple[list[str], str]]:
                 child = child.next
             stack.extend(reversed(children))
     flush()
-    return blocks
+    return list(paths), blocks
 
 
 def _is_hidden(attributes: dict[str, str | None]) -> bool:
