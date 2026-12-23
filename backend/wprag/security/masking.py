@@ -23,22 +23,32 @@ def _passes_luhn(digits: str) -> bool:
 
 
 def _mask_cards(match: re.Match[str]) -> str:
-    # A card may be followed by its CVV or preceded by another number, so try every
-    # stretch of whole groups, longest first. Even indices are digits, odd are separators.
+    # A card may sit next to a CVV or another number, and a stretch that takes in a neighbour
+    # can pass Luhn by chance. So find every valid stretch of whole groups and mask the union.
+    # Even indices are digits, odd are separators.
     parts = re.split(r"([ -])", match[0])
-    start = 0
-    while start < len(parts):
-        for end in range(min(len(parts), start + 37), start, -2):
+    spans: list[list[int]] = []
+    for start in range(0, len(parts), 2):
+        # 19 digits are at most 19 groups, which with their separators are 37 parts.
+        for end in range(start + 1, min(len(parts), start + 37) + 1, 2):
             digits = "".join(parts[start:end:2])
             if 13 <= len(digits) <= 19 and _passes_luhn(digits):
-                parts[start:end] = ["[card]"]
-                break
-        start += 2
+                if spans and start < spans[-1][1]:
+                    spans[-1][1] = max(spans[-1][1], end)
+                else:
+                    spans.append([start, end])
+    # Last first, so that the earlier indices stay good.
+    for start, end in reversed(spans):
+        parts[start:end] = ["[card]"]
     return "".join(parts)
 
 
 def _mask_phone(match: re.Match[str]) -> str:
-    return "[phone]" if 9 <= sum(c.isdigit() for c in match[0]) <= 15 else match[0]
+    groups = re.findall(r"\d+", match[0])
+    digits = sum(map(len, groups))
+    # Over 15 digits in several groups is taken to be numbers side by side, so all of it goes.
+    # A single group that long is an identifier.
+    return "[phone]" if digits >= 9 and (digits <= 15 or len(groups) > 1) else match[0]
 
 
 def mask_pii(text: str) -> str:
