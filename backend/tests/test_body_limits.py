@@ -1,10 +1,14 @@
 """No route reads a body before it knows the caller, or more of one than it allows."""
 
+from uuid import uuid4
+
 import pytest
 from conftest import auth
 
-SITE = "/v1/admin/sites"
+SITES = "/v1/admin/sites"
+SITE = f"{SITES}/{uuid4()}"
 SETTINGS = "/v1/site/settings"
+SMALL = [("PUT", SETTINGS), ("POST", SITES), ("PATCH", SITE)]
 
 
 class Body:
@@ -20,7 +24,7 @@ class Body:
             yield b"x" * 10_000
 
 
-@pytest.mark.parametrize(("method", "path"), [("PUT", SETTINGS), ("POST", SITE)])
+@pytest.mark.parametrize(("method", "path"), SMALL)
 async def test_body_of_an_unknown_caller_is_not_read(client, method, path):
     body = Body()
     r = await client.request(method, path, content=body)
@@ -28,7 +32,7 @@ async def test_body_of_an_unknown_caller_is_not_read(client, method, path):
     assert body.read == 0
 
 
-@pytest.mark.parametrize(("method", "path"), [("PUT", SETTINGS), ("POST", SITE)])
+@pytest.mark.parametrize(("method", "path"), SMALL)
 async def test_small_routes_read_at_most_64_kilobytes(
     client, site_with_key, operator_headers, method, path
 ):
@@ -39,7 +43,7 @@ async def test_small_routes_read_at_most_64_kilobytes(
     assert body.read == 7
 
 
-@pytest.mark.parametrize(("method", "path"), [("PUT", SETTINGS), ("POST", SITE)])
+@pytest.mark.parametrize(("method", "path"), SMALL)
 async def test_unreadable_body_is_refused(client, site_with_key, operator_headers, method, path):
     headers = auth(site_with_key[1]) if path == SETTINGS else operator_headers
     r = await client.request(method, path, headers=headers, content=b"{")

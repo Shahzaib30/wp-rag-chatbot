@@ -14,8 +14,10 @@ from pydantic import (
     Field,
     StringConstraints,
     ValidationError,
+    model_validator,
 )
-from sqlalchemy import func, select
+from sqlalchemy import Text, cast, func, select, update
+from sqlalchemy.dialects.postgresql import ARRAY, aggregate_order_by
 
 from wprag.api.body import SMALL_BODY, body_of
 from wprag.api.conversations import ConversationId, read_conversation
@@ -70,12 +72,12 @@ DontKnowText = text_of(1, 500)
 Origin = Annotated[str, AfterValidator(_origin)]
 
 
-class NewSite(BaseModel):
+Origins = Annotated[list[Origin], Field(min_length=1, max_length=20)]
+
+
+class _SiteOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: Name
-    allowed_origins: list[Origin] = Field(min_length=1, max_length=20)
-    # Left out, these take the database's defaults.
     language: Language | None = None
     dont_know_text: DontKnowText | None = None
     monthly_message_cap: int | None = Field(None, ge=0, le=INT_MAX)
@@ -83,21 +85,89 @@ class NewSite(BaseModel):
     retention_days: int | None = Field(None, ge=1, le=INT_MAX)
 
 
+class NewSite(_SiteOptions):
+    """Options left out take the database's defaults."""
+
+    name: Name
+    allowed_origins: Origins
+
+
+class SiteChanges(_SiteOptions):
+    """What is left out stays as it is."""
+
+    name: Name | None = None
+    allowed_origins: Origins | None = None
+
+    @model_validator(mode="after")
+    def at_least_one(self):
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("send at least one field to change")
+        return self
+
+
+SITE_FIELDS = (
+    "name",
+    "allowed_origins",
+    "language",
+    "dont_know_text",
+    "monthly_message_cap",
+    "max_concurrent_chats",
+    "retention_days",
+)
+
+
+def _checked(model: type[BaseModel], values: dict) -> dict:
+    """The values that were given, for callers that do not come through a route."""
+    try:
+        return model(**values).model_dump(exclude_none=True)
+    except ValidationError as error:
+        first = error.errors()[0]
+        field = ".".join(str(part) for part in first["loc"])
+        raise ApiError("invalid_request", f"{field}: {first['msg']}".lstrip(": ")) from None
+
+
 def _no_such_site() -> ApiError:
     return ApiError("not_found", "No such site")
 
 
 async def create_site(name: str, allowed_origins: list[str], **options) -> Site:
-    try:
-        new = NewSite(name=name, allowed_origins=allowed_origins, **options)
-    except ValidationError as error:
-        first = error.errors()[0]
-        field = ".".join(str(part) for part in first["loc"])
-        raise ApiError("invalid_request", f"{field}: {first['msg']}") from None
-    site = Site(**new.model_dump(exclude_none=True))
+    site = Site(**_checked(NewSite, {"name": name, "allowed_origins": allowed_origins, **options}))
     async with system_session() as s:
         s.add(site)
     return site
+
+
+async def update_site(site_id: UUID, **changes) -> Site:
+    """Changes the fields given, and returns the site as it then is."""
+    values = _checked(SiteChanges, changes)
+    async with system_session() as s:
+        site = await s.scalar(
+            update(Site).where(Site.id == site_id).values(**values).returning(Site)
+        )
+    if site is None:
+        raise _no_such_site()
+    return site
+
+
+async def list_sites() -> list[dict]:
+    """Every site with the ids of its active keys, oldest first."""
+    keys = func.array_agg(aggregate_order_by(ApiKey.kid, ApiKey.created_at, ApiKey.kid))
+    active_keys = (
+        select(func.coalesce(keys, cast([], ARRAY(Text))))
+        .where(ApiKey.site_id == Site.id, ApiKey.revoked_at.is_(None))
+        .scalar_subquery()
+    )
+    async with system_session() as s:
+        sites = await s.execute(
+            select(
+                Site.id,
+                Site.name,
+                Site.allowed_origins,
+                Site.created_at,
+                active_keys.label("active_keys"),
+            ).order_by(Site.created_at, Site.id)
+        )
+    return [dict(site) for site in sites.mappings()]
 
 
 async def issue_key(site_id: UUID) -> str:
@@ -146,10 +216,26 @@ async def delete_site(site_id: UUID) -> None:
 router = APIRouter(prefix="/v1/admin/sites", dependencies=[Depends(require_operator)])
 
 
+def _described(site: Site) -> dict:
+    return {"id": site.id, **{field: getattr(site, field) for field in SITE_FIELDS}}
+
+
+@router.get("")
+async def get_sites():
+    return {"sites": await list_sites()}
+
+
 @router.post("", status_code=201)
 async def post_site(body: Annotated[NewSite, body_of(NewSite, require_operator, SMALL_BODY)]):
-    site = await create_site(**body.model_dump(exclude_none=True))
-    return {"id": site.id, **{field: getattr(site, field) for field in NewSite.model_fields}}
+    return _described(await create_site(**body.model_dump(exclude_none=True)))
+
+
+@router.patch("/{site_id}")
+async def patch_site(
+    site_id: UUID,
+    body: Annotated[SiteChanges, body_of(SiteChanges, require_operator, SMALL_BODY)],
+):
+    return _described(await update_site(site_id, **body.model_dump(exclude_none=True)))
 
 
 @router.post("/{site_id}/keys", status_code=201)

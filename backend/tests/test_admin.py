@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from datetime import datetime
 
 import pytest
 from conftest import auth
@@ -90,13 +91,114 @@ async def test_revoke_is_repeatable_and_limited_to_the_site(
 
 
 @pytest.mark.parametrize(
-    ("method", "path"),
-    [("POST", "/keys"), ("DELETE", "/keys/0123456789ab"), ("DELETE", "")],
+    ("method", "path", "body"),
+    [
+        ("POST", "/keys", None),
+        ("DELETE", "/keys/0123456789ab", None),
+        ("DELETE", "", None),
+        ("PATCH", "", {"name": "x"}),
+    ],
 )
-async def test_unknown_site_is_not_found(client, operator_headers, method, path):
+async def test_unknown_site_is_not_found(client, operator_headers, method, path, body):
     url = f"/v1/admin/sites/{uuid.uuid4()}{path}"
-    r = await client.request(method, url, headers=operator_headers)
+    r = await client.request(method, url, headers=operator_headers, json=body)
     assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+
+
+CHANGES = {
+    "name": "Renamed",
+    "allowed_origins": ["https://new.test", "https://www.new.test"],
+    "language": "de",
+    "dont_know_text": "Keine Ahnung.",
+    "monthly_message_cap": 7,
+    "max_concurrent_chats": 2,
+    "retention_days": 30,
+}
+
+
+async def test_update_every_field_of_a_site(client, site_with_key, operator_headers):
+    site, _ = site_with_key
+    url = f"/v1/admin/sites/{site.id}"
+    r = await client.patch(url, headers=operator_headers, json=CHANGES)
+    assert r.status_code == 200 and r.json() == {"id": str(site.id), **CHANGES}
+    saved = await stored_site(site.id)
+    assert {field: getattr(saved, field) for field in CHANGES} == CHANGES
+
+
+@pytest.mark.parametrize("field", CHANGES)
+async def test_update_leaves_the_other_fields_and_sites_alone(
+    client, site_with_key, operator_headers, field
+):
+    site, _ = site_with_key
+    other = await add_site()
+    before = {name: getattr(site, name) for name in CHANGES}
+    url = f"/v1/admin/sites/{site.id}"
+    r = await client.patch(url, headers=operator_headers, json={field: CHANGES[field]})
+    assert r.json() == {"id": str(site.id), **before, field: CHANGES[field]}
+    assert (await stored_site(other)).name == "Other"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"name": None},
+        {"name": " "},
+        {"allowed_origins": []},
+        {"allowed_origins": ["https://x.test/path"]},
+        {"language": "e"},
+        {"dont_know_text": "x" * 501},
+        {"monthly_message_cap": -1},
+        {"max_concurrent_chats": 0},
+        {"retention_days": 0},
+        {"id": "x", "name": "x"},
+    ],
+)
+async def test_update_rejects_bad_values(client, site_with_key, operator_headers, body):
+    site, _ = site_with_key
+    r = await client.patch(f"/v1/admin/sites/{site.id}", headers=operator_headers, json=body)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_request"
+    saved = await stored_site(site.id)
+    assert all(getattr(saved, name) == getattr(site, name) for name in CHANGES)
+
+
+async def test_list_sites_with_their_active_keys(client, site_with_key, operator_headers):
+    site, key = site_with_key
+    other = await add_site()
+    kid = parse_api_key(key)[0]
+    url = f"/v1/admin/sites/{site.id}/keys"
+    second = (await client.post(url, headers=operator_headers)).json()["kid"]
+    r = await client.get("/v1/admin/sites", headers=operator_headers)
+    assert r.status_code == 200
+    first, last = r.json()["sites"]
+    assert datetime.fromisoformat(first.pop("created_at")) == site.created_at
+    assert first == {
+        "id": str(site.id),
+        "name": site.name,
+        "allowed_origins": ["https://shop.test"],
+        "active_keys": [kid, second],
+    }
+    assert (last["id"], last["active_keys"]) == (str(other), [])
+
+    await client.delete(f"{url}/{kid}", headers=operator_headers)
+    r = await client.get("/v1/admin/sites", headers=operator_headers)
+    assert r.json()["sites"][0]["active_keys"] == [second]
+
+
+async def test_no_sites_to_list(client, operator_headers):
+    r = await client.get("/v1/admin/sites", headers=operator_headers)
+    assert r.json() == {"sites": []}
+
+
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+async def test_a_site_key_cannot_list_or_update_sites(client, site_with_key, method):
+    site, key = site_with_key
+    url = "/v1/admin/sites" + (f"/{site.id}" if method == "PATCH" else "")
+    body = {"monthly_message_cap": 1_000_000}
+    for headers in (auth(key), {}):
+        r = await client.request(method, url, headers=headers, json=body)
+        assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_key"
+    assert (await stored_site(site.id)).monthly_message_cap == site.monthly_message_cap
 
 
 async def add_content(site_id):
