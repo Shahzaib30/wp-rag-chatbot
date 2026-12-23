@@ -37,3 +37,18 @@ async def test_real_models_tell_a_relevant_passage_from_an_unrelated_one(setting
     )
     relevant, unrelated = await rr.score(question, passages)
     assert relevant > unrelated
+
+
+@pytest.mark.slow
+async def test_real_embedder_places_a_question_near_its_topic(settings):
+    emb = FastEmbedEmbedder(settings.embedding_model, settings.model_cache_dir)
+    query = await emb.embed_query("How long does delivery to Germany take?")
+    shipping, returns = await emb.embed_passages(
+        [
+            "Shipping: parcels to European countries arrive within three to five working days.",
+            "Returns: you can send items back within 30 days for a full refund.",
+        ]
+    )
+    assert sum(a * b for a, b in zip(query, shipping, strict=True)) > sum(
+        a * b for a, b in zip(query, returns, strict=True)
+    )

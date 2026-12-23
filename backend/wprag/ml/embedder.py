@@ -8,7 +8,14 @@ from typing import Protocol
 
 from fastembed import TextEmbedding
 
+from wprag.ml.threads import run_alone
 from wprag.models import EMBEDDING_DIMENSIONS
+
+# Qwen3 embedding models expect a question to say what it is for, and a passage to be bare.
+# fastembed's query_embed adds nothing, so it is added here.
+QWEN3_QUERY = (
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+)
 
 
 class Embedder(Protocol):
@@ -33,11 +40,13 @@ class FastEmbedEmbedder:
 
     async def _run(self, embed) -> list[list[float]]:
         # The vectors come from a generator, so it is read in the thread too.
-        async with self._lock:
-            return await asyncio.to_thread(lambda: [vector.tolist() for vector in embed()])
+        return await run_alone(self._lock, lambda: [vector.tolist() for vector in embed()])
 
     async def embed_query(self, text: str) -> list[float]:
-        [vector] = await self._run(lambda: self._model.query_embed(text))
+        if self.name.startswith("Qwen/Qwen3-Embedding"):
+            [vector] = await self.embed_passages([QWEN3_QUERY + text])
+        else:
+            [vector] = await self._run(lambda: self._model.query_embed(text))
         return vector
 
     async def embed_passages(self, texts: list[str]) -> list[list[float]]:

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from datetime import timedelta
+from uuid import UUID
 
 from sqlalchemy import delete, func, select
 
@@ -12,32 +13,50 @@ from wprag.config import get_settings
 from wprag.db import system_session, tenant_session
 from wprag.ingest.worker import run_one_job
 from wprag.ml.embedder import Embedder, FastEmbedEmbedder
-from wprag.models import Conversation, Site, UsedPass
+from wprag.models import Conversation, IngestJob, Site, UsedPass
 
 IDLE_SECONDS = 2
 MAINTENANCE_SECONDS = 600
+FINISHED_JOBS_KEPT = timedelta(hours=24)
 
 logger = logging.getLogger("wprag.worker")
 
 
 async def purge_expired() -> None:
-    """Delete expired pass ids, and conversations older than their site keeps them."""
+    """Delete what each site no longer needs: expired pass ids, conversations older than the
+    site keeps them, and ingest jobs that ended more than a day ago.
+
+    An error is logged and the next site is done.
+    """
     async with system_session() as s:
         sites = (await s.execute(select(Site.id, Site.retention_days))).all()
     for site_id, retention_days in sites:
-        async with tenant_session(site_id) as s:
-            await s.execute(
-                delete(UsedPass).where(
-                    UsedPass.site_id == site_id, UsedPass.expires_at < func.now()
-                )
+        try:
+            await _purge_site(site_id, retention_days)
+        except Exception as error:
+            logger.error("purge failed site=%s: %s", site_id, type(error).__name__)
+
+
+async def _purge_site(site_id: UUID, retention_days: int) -> None:
+    async with tenant_session(site_id) as s:
+        await s.execute(
+            delete(UsedPass).where(UsedPass.site_id == site_id, UsedPass.expires_at < func.now())
+        )
+        # Messages go with their conversation.
+        await s.execute(
+            delete(Conversation).where(
+                Conversation.site_id == site_id,
+                Conversation.last_message_at < func.now() - timedelta(days=retention_days),
             )
-            # Messages go with their conversation.
-            await s.execute(
-                delete(Conversation).where(
-                    Conversation.site_id == site_id,
-                    Conversation.last_message_at < func.now() - timedelta(days=retention_days),
-                )
+        )
+        # A finished job still holds its page's HTML. A failure stays listed on its document.
+        await s.execute(
+            delete(IngestJob).where(
+                IngestJob.site_id == site_id,
+                IngestJob.status.in_(("done", "failed")),
+                IngestJob.updated_at < func.now() - FINISHED_JOBS_KEPT,
             )
+        )
 
 
 async def _work(embedder: Embedder) -> None:

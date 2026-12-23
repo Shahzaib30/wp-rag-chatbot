@@ -6,6 +6,8 @@ from typing import Protocol
 
 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
+from wprag.ml.threads import run_alone
+
 
 class Reranker(Protocol):
     loaded: bool
@@ -24,8 +26,7 @@ class FastEmbedReranker:
         self._lock = asyncio.Lock()
 
     async def score(self, query: str, passages: list[str]) -> list[float]:
-        async with self._lock:
-            return await asyncio.to_thread(lambda: list(self._model.rerank(query, passages)))
+        return await run_alone(self._lock, lambda: list(self._model.rerank(query, passages)))
 
 
 class FakeReranker:

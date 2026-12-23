@@ -103,7 +103,9 @@ async def _claim() -> IngestJob | None:
         return None
     async with tenant_session(row.site_id) as s:
         # None if the site was deleted in between.
-        return await s.get(IngestJob, row.id)
+        return await s.scalar(
+            select(IngestJob).where(IngestJob.id == row.id, IngestJob.site_id == row.site_id)
+        )
 
 
 def _ours(job: IngestJob):

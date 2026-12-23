@@ -3,11 +3,12 @@ from uuid import uuid4
 
 import pytest
 from conftest import auth, doc
-from sqlalchemy import func, select, text, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from wprag.db import system_session, tenant_session
+from wprag import worker
+from wprag.db import _engine, system_session, tenant_session
 from wprag.ingest.worker import passage_text, run_one_job, ts_config
 from wprag.models import Chunk, Conversation, Document, IngestJob, Message, UsedPass
 from wprag.worker import purge_expired
@@ -439,3 +440,73 @@ async def test_expired_passes_purged(make_site):
     for site in (a, b):
         [left] = await rows(site, UsedPass, UsedPass.jti)
         assert left.expires_at > now
+
+
+async def test_claimed_job_is_read_for_its_own_site_only(client, site_with_key, fake_embedder):
+    _, key = site_with_key
+    await ingest(client, key, doc(1))
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = _engine().sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        await run_one_job(fake_embedder)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    reads = [q for q in statements if q.startswith("SELECT") and "FROM ingest_jobs" in q]
+    assert reads and all("ingest_jobs.site_id =" in q for q in reads)
+
+
+async def test_finished_jobs_are_purged_after_a_day(make_site):
+    site = await make_site()
+
+    def job(external_id, status, hours):
+        return IngestJob(
+            site_id=site.id,
+            external_id=external_id,
+            action="upsert",
+            payload={},
+            status=status,
+            updated_at=datetime.now(UTC) - timedelta(hours=hours),
+        )
+
+    await add(
+        site,
+        job("old done", "done", 25),
+        job("old failed", "failed", 25),
+        job("new done", "done", 23),
+        job("new failed", "failed", 23),
+        job("queued", "queued", 1000),
+        job("running", "running", 1000),
+    )
+    await purge_expired()
+    assert [j.external_id for j in await jobs(site)] == [
+        "new done",
+        "new failed",
+        "queued",
+        "running",
+    ]
+
+
+async def test_one_sites_purge_error_does_not_stop_the_others(make_site, monkeypatch, caplog):
+    sites = [await make_site(), await make_site()]
+    for site in sites:
+        await add(site, conversation(site, 91))
+    failed = []
+
+    def first_fails(site_id):
+        if not failed:
+            failed.append(site_id)
+            raise RuntimeError("visitor words")
+        return tenant_session(site_id)
+
+    monkeypatch.setattr(worker, "tenant_session", first_fails)
+    await purge_expired()
+    for site in sites:
+        left = await rows(site, Conversation, Conversation.id)
+        assert len(left) == (1 if site.id in failed else 0)
+    assert "RuntimeError" in caplog.text and str(failed[0]) in caplog.text
+    assert "visitor words" not in caplog.text
