@@ -38,6 +38,8 @@ final class Uninstaller {
 				}
 			}
 		);
+		// Only a cache, so it goes either way. Named here: the updater may be left out of a build.
+		delete_site_transient( 'wprag_update_manifest' );
 	}
 
 	/**

@@ -7,3 +7,11 @@ phpunit.xml.dist
 tests
 vendor
 node_modules
+tests-js
+.distignore
+.git
+.gitignore
+.gitkeep
+*.log
+*.md
+*.zip

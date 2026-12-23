@@ -15,6 +15,7 @@ class WPRAG_Options_Test extends WPRAG_TestCase {
 			'post_types'          => array( 'page', 'post' ),
 			'lead_after'          => 3,
 			'lead_skippable'      => true,
+			'lead_consent_text'   => 'I agree to be contacted about my enquiry.',
 			'dont_know_text'      => 'Sorry, I could not find that on this site.',
 			'privacy_text'        => 'AI answers can be wrong.',
 			'privacy_url'         => '',
@@ -213,6 +214,9 @@ class WPRAG_Options_Test extends WPRAG_TestCase {
 		$this->assertSame( str_repeat( 'a', 500 ), $this->sanitized( 'dont_know_text', str_repeat( 'a', 501 ) ) );
 		$this->assertSame( \WPRAG\Options::defaults()['dont_know_text'], $this->sanitized( 'dont_know_text', '  ' ) );
 		$this->assertSame( str_repeat( 'a', 300 ), $this->sanitized( 'privacy_text', str_repeat( 'a', 301 ) ) );
+		$this->assertSame( str_repeat( 'a', 300 ), $this->sanitized( 'lead_consent_text', str_repeat( 'a', 301 ) ) );
+		$this->assertSame( 'Yes', $this->sanitized( 'lead_consent_text', '<b>Yes</b>' ) );
+		$this->assertSame( 'I agree to be contacted about my enquiry.', $this->sanitized( 'lead_consent_text', ' <br> ' ) );
 		$this->assertSame( 'https://example.com/privacy', $this->sanitized( 'privacy_url', 'https://example.com/privacy' ) );
 		$this->assertSame( '', $this->sanitized( 'privacy_url', 'javascript:alert(1)' ) );
 	}

@@ -34,6 +34,7 @@ final class Options {
 			'post_types'          => array( 'page', 'post' ),
 			'lead_after'          => 3,
 			'lead_skippable'      => true,
+			'lead_consent_text'   => __( 'I agree to be contacted about my enquiry.', 'wp-rag-chatbot' ),
 			'dont_know_text'      => __( 'Sorry, I could not find that on this site.', 'wp-rag-chatbot' ),
 			'privacy_text'        => __( 'AI answers can be wrong.', 'wp-rag-chatbot' ),
 			'privacy_url'         => '',
@@ -196,6 +197,9 @@ final class Options {
 			case 'greeting':
 			case 'privacy_text':
 				return self::sanitize_text( $string, 300 );
+			case 'lead_consent_text':
+				$text = self::sanitize_text( $string, 300 );
+				return '' === $text ? $fallback : $text;
 			case 'dont_know_text':
 				$text = self::sanitize_text( $string, 500 );
 				return '' === $text ? $fallback : $text;

@@ -29,7 +29,7 @@ final class Leads {
 	 */
 	private const BATCH = 200;
 
-	private const META_KEYS = array( '_wprag_name', '_wprag_email', '_wprag_page_url', '_wprag_conversation_id', '_wprag_visitor_id', '_wprag_consent_at' );
+	private const META_KEYS = array( '_wprag_name', '_wprag_email', '_wprag_page_url', '_wprag_conversation_id', '_wprag_visitor_id', '_wprag_consent_at', '_wprag_consent_text' );
 
 	/**
 	 * Registers the hooks.
@@ -40,6 +40,9 @@ final class Leads {
 		add_action( 'admin_menu', array( self::class, 'register_menu' ), 11 );
 		add_filter( 'parent_file', array( self::class, 'highlight_menu' ) );
 		add_filter( 'manage_' . self::POST_TYPE . '_posts_columns', array( self::class, 'columns' ) );
+		add_filter( 'list_table_primary_column', array( self::class, 'primary_column' ), 10, 2 );
+		add_filter( 'bulk_actions-edit-' . self::POST_TYPE, array( self::class, 'bulk_actions' ) );
+		add_filter( 'map_meta_cap', array( self::class, 'forbid_editing' ), 10, 4 );
 		add_action( 'manage_' . self::POST_TYPE . '_posts_custom_column', array( self::class, 'render_column' ), 10, 2 );
 		add_action( 'manage_posts_extra_tablenav', array( self::class, 'render_export_button' ) );
 		add_action( 'admin_post_' . self::EXPORT_ACTION, array( self::class, 'handle_export' ) );
@@ -156,12 +159,17 @@ final class Leads {
 			'_wprag_conversation_id' => $lead['cid'],
 			'_wprag_visitor_id'      => $lead['visitor_id'],
 			'_wprag_consent_at'      => gmdate( 'Y-m-d\TH:i:s\Z' ),
+			// What was agreed to, as the form showed it.
+			'_wprag_consent_text'    => wp_specialchars_decode( Options::get( 'lead_consent_text' ), ENT_QUOTES ),
 		);
 
 		$existing = self::recent( $lead );
 		if ( null !== $existing ) {
 			foreach ( $meta as $key => $value ) {
-				update_post_meta( $existing, $key, wp_slash( $value ) );
+				// False also means "unchanged", so what is stored decides.
+				if ( ! update_post_meta( $existing, $key, wp_slash( $value ) ) && get_post_meta( $existing, $key, true ) !== $value ) {
+					return new WP_Error( 'wprag_storage_failed', __( 'Your details could not be saved. Please try again.', 'wp-rag-chatbot' ), array( 'status' => 500 ) );
+				}
 			}
 
 			return $existing;
@@ -202,17 +210,50 @@ final class Leads {
 	}
 
 	/**
-	 * The list's columns. The title is the email address, and holds the row's actions.
+	 * Makes leads read-only: they record what a visitor sent and agreed to. Listing and deleting stay.
+	 *
+	 * @param string[] $caps    What is needed so far.
+	 * @param string   $cap     The capability asked about.
+	 * @param int      $user_id The user.
+	 * @param array    $args    The post's id comes first.
+	 */
+	public static function forbid_editing( array $caps, string $cap, int $user_id, array $args ): array {
+		return 'edit_post' === $cap && isset( $args[0] ) && self::POST_TYPE === get_post_type( $args[0] ) ? array( 'do_not_allow' ) : $caps;
+	}
+
+	/**
+	 * Leaves out the bulk edit, which would be refused.
+	 *
+	 * @param array $actions The bulk actions.
+	 */
+	public static function bulk_actions( array $actions ): array {
+		unset( $actions['edit'] );
+
+		return $actions;
+	}
+
+	/**
+	 * Puts the row's actions under the email address.
+	 *
+	 * @param string $column    The primary column.
+	 * @param string $screen_id The list's screen.
+	 */
+	public static function primary_column( $column, $screen_id ) {
+		return 'edit-' . self::POST_TYPE === $screen_id ? 'wprag_email' : $column;
+	}
+
+	/**
+	 * The list's columns, filled from the meta.
 	 *
 	 * @param array $columns The default columns.
 	 */
 	public static function columns( array $columns ): array {
 		return array(
-			'cb'         => $columns['cb'] ?? '',
-			'wprag_name' => __( 'Name', 'wp-rag-chatbot' ),
-			'title'      => __( 'Email', 'wp-rag-chatbot' ),
-			'wprag_page' => __( 'Page', 'wp-rag-chatbot' ),
-			'date'       => __( 'Date', 'wp-rag-chatbot' ),
+			'cb'          => $columns['cb'] ?? '',
+			'wprag_name'  => __( 'Name', 'wp-rag-chatbot' ),
+			'wprag_email' => __( 'Email', 'wp-rag-chatbot' ),
+			'wprag_page'  => __( 'Page', 'wp-rag-chatbot' ),
+			'date'        => __( 'Date', 'wp-rag-chatbot' ),
 		);
 	}
 
@@ -225,6 +266,8 @@ final class Leads {
 	public static function render_column( string $column, int $post_id ): void {
 		if ( 'wprag_name' === $column ) {
 			echo esc_html( get_post_meta( $post_id, '_wprag_name', true ) );
+		} elseif ( 'wprag_email' === $column ) {
+			echo esc_html( get_post_meta( $post_id, '_wprag_email', true ) );
 		} elseif ( 'wprag_page' === $column ) {
 			$url = get_post_meta( $post_id, '_wprag_page_url', true );
 			if ( '' !== $url ) {
@@ -296,6 +339,7 @@ final class Leads {
 				__( 'Page', 'wp-rag-chatbot' ),
 				__( 'Conversation', 'wp-rag-chatbot' ),
 				__( 'Date (UTC)', 'wp-rag-chatbot' ),
+				__( 'Consent', 'wp-rag-chatbot' ),
 			)
 		);
 
@@ -317,8 +361,12 @@ final class Leads {
 
 			foreach ( $ids as $id ) {
 				$row = array();
-				foreach ( array( '_wprag_name', '_wprag_email', '_wprag_page_url', '_wprag_conversation_id', '_wprag_consent_at' ) as $key ) {
-					$row[] = self::csv_cell( (string) get_post_meta( $id, $key, true ) );
+				foreach ( array( '_wprag_name', '_wprag_email', '_wprag_page_url', '_wprag_conversation_id', '_wprag_consent_at', '_wprag_consent_text' ) as $key ) {
+					$value = (string) get_post_meta( $id, $key, true );
+					if ( '_wprag_name' === $key ) {
+						$value = str_replace( array( "\t", "\r", "\n" ), ' ', $value );
+					}
+					$row[] = self::csv_cell( $value );
 				}
 
 				yield $row;
@@ -330,11 +378,14 @@ final class Leads {
 	}
 
 	/**
-	 * Keeps a spreadsheet from reading a cell as a formula.
+	 * Keeps a spreadsheet from reading a cell, or a piece of one, as a formula. Where the list separator
+	 * is a semicolon, a spreadsheet splits at one inside a cell that fputcsv() did not quote.
 	 *
 	 * @param string $value The cell.
 	 */
 	public static function csv_cell( string $value ): string {
+		$value = (string) preg_replace( '/(?<=[;\t\r\n])(?="*[=+\-@])/', "'", $value );
+
 		return '' !== $value && str_contains( "=+-@\t\r", $value[0] ) ? "'" . $value : $value;
 	}
 

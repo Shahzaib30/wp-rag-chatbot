@@ -22,6 +22,21 @@ If a port is taken, change `port` or `testsPort` in `.wp-env.json`. Both sites l
 
 wp-env warns at start that its built-in tests environment is deprecated. The PHP commands below run in its `tests-cli` container.
 
+## Building for WordPress.org
+
+`wp-rag-chatbot/.distignore` lists what never ships. The private zip includes the updater.
+WordPress.org forbids custom updaters, so a build for it must also leave out `includes/class-updater.php`
+and the `Updater` block in `Plugin::boot()` (the block tolerates the missing class, so removing the file is enough for it to run).
+Also leave `WPRAG_UPDATE_URL` out of `readme.txt` there, and add a `Contributors` line with the WordPress.org user name.
+
+## Translations
+
+Regenerate the template after changing any user-facing text:
+
+```sh
+npx wp-env run cli --env-cwd=wp-content/plugins/wp-rag-chatbot -- wp i18n make-pot . languages/wp-rag-chatbot.pot --exclude=tests,tests-js,vendor,node_modules
+```
+
 ## Checks
 
 ```sh

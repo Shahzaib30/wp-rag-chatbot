@@ -405,6 +405,52 @@
 		};
 	}
 
+	/**
+	 * Tells whether it is time for the lead form.
+	 *
+	 * @param {number}  answered  How many questions were answered in this session.
+	 * @param {number}  leadAfter After how many to ask; 0 never.
+	 * @param {?string} lead      What became of the form: 'sent', 'skipped' or null.
+	 * @return {boolean} Whether to show it.
+	 */
+	function isLeadDue( answered, leadAfter, lead ) {
+		return leadAfter > 0 && answered >= leadAfter && 'sent' !== lead && 'skipped' !== lead;
+	}
+
+	/**
+	 * What to show for WordPress's answer to a lead.
+	 *
+	 * @param {number} status The HTTP status; undefined when there was no answer.
+	 * @param {Object} body   The JSON body.
+	 * @return {Object} { type: 'sent'|'field'|'rate_limited'|'retry', field }.
+	 */
+	function leadOutcome( status, body ) {
+		if ( 201 === status ) {
+			return { type: 'sent' };
+		}
+		const code = body && body.code;
+		const field = 'wprag_bad_request' === code && body.data && body.data.field;
+		if ( [ 'name', 'email', 'consent' ].includes( field ) ) {
+			return { type: 'field', field };
+		}
+		return { type: 'wprag_rate_limited' === code ? 'rate_limited' : 'retry' };
+	}
+
+	// After this many failed sends the visitor is not made to wait for the form.
+	const LEAD_MAX_FAILURES = 3;
+
+	/**
+	 * Tells whether the message input is off until the lead form is sent.
+	 *
+	 * @param {boolean} shown     Whether the form is waiting.
+	 * @param {boolean} skippable Whether it can be skipped.
+	 * @param {number}  failures  Failed sends in this session, wrong fields not counted.
+	 * @return {boolean} Whether the input is off.
+	 */
+	function isComposerLocked( shown, skippable, failures ) {
+		return shown && ! skippable && failures < LEAD_MAX_FAILURES;
+	}
+
 	const UNFINISHED = [ 'streaming', 'stopped', 'error' ];
 
 	// The status is kept only when the answer did not complete.
@@ -420,7 +466,7 @@
 	}
 
 	function readState( value ) {
-		const state = { cid: null, messages: [], answered: 0, lead: null };
+		const state = { cid: null, messages: [], answered: 0, lead: null, leadFailures: 0 };
 		if ( ! value || ! Array.isArray( value.messages ) ) {
 			return state;
 		}
@@ -436,6 +482,9 @@
 		}
 		if ( undefined !== value.lead ) {
 			state.lead = value.lead;
+		}
+		if ( Number.isInteger( value.leadFailures ) && value.leadFailures > 0 ) {
+			state.leadFailures = value.leadFailures;
 		}
 		return state;
 	}
@@ -478,6 +527,9 @@
 		isChatUrl,
 		nextAnnouncement,
 		createDeadline,
+		isLeadDue,
+		leadOutcome,
+		isComposerLocked,
 		createStore,
 	};
 

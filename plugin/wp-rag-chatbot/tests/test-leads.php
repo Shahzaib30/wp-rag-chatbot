@@ -172,7 +172,7 @@ class WPRAG_Leads_Test extends WPRAG_TestCase {
 			$this->assertStringStartsWith( '_wprag_', $key );
 			$this->assertFalse( $meta['show_in_rest'], $key );
 		}
-		$this->assertCount( 6, get_registered_meta_keys( 'post', Leads::POST_TYPE ) );
+		$this->assertCount( 7, get_registered_meta_keys( 'post', Leads::POST_TYPE ) );
 	}
 
 	public function test_only_administrators_can_read_leads_and_nobody_creates_them_by_hand() {
@@ -195,10 +195,26 @@ class WPRAG_Leads_Test extends WPRAG_TestCase {
 		$this->assertFalse( current_user_can( 'read_post', $id ), 'Even a published one.' );
 
 		$this->log_in( 'administrator' );
-		foreach ( array( 'read_post', 'edit_post', 'delete_post' ) as $cap ) {
+		wp_update_post(
+			array(
+				'ID'          => $id,
+				'post_status' => 'private',
+			)
+		);
+		foreach ( array( 'read_post', 'delete_post' ) as $cap ) {
 			$this->assertTrue( current_user_can( $cap, $id ), $cap );
 		}
+		$this->assertTrue( current_user_can( $type->cap->edit_posts ), 'The list.' );
+		$this->assertFalse( current_user_can( 'edit_post', $id ), 'Leads are read-only.' );
+		$this->assertFalse( current_user_can( $type->cap->edit_post, $id ) );
 		$this->assertFalse( current_user_can( $type->cap->create_posts ) );
+		$this->assertTrue( current_user_can( 'edit_post', self::factory()->post->create() ), 'Other posts are left alone.' );
+		$actions = array(
+			'edit'  => 'Edit',
+			'trash' => 'Trash',
+		);
+		// phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core's name for the hook.
+		$this->assertSame( array( 'trash' => 'Trash' ), apply_filters( 'bulk_actions-edit-wprag_lead', $actions ) );
 	}
 
 	public function test_lead_is_stored() {
@@ -396,8 +412,12 @@ class WPRAG_Leads_Test extends WPRAG_TestCase {
 	public function test_list_columns_and_export_button() {
 		$id = $this->lead( array( 'name' => 'Anna & Bo' ) );
 
-		$this->assertSame( array( 'cb', 'wprag_name', 'title', 'wprag_page', 'date' ), array_keys( apply_filters( 'manage_wprag_lead_posts_columns', array( 'cb' => '<input>' ) ) ) );
+		$this->assertSame( array( 'cb', 'wprag_name', 'wprag_email', 'wprag_page', 'date' ), array_keys( apply_filters( 'manage_wprag_lead_posts_columns', array( 'cb' => '<input>' ) ) ) );
 		$this->assertSame( 'Anna &amp; Bo', get_echo( 'do_action', array( 'manage_wprag_lead_posts_custom_column', 'wprag_name', $id ) ) );
+		update_post_meta( $id, '_wprag_email', 'meta@example.com' );
+		$this->assertSame( 'meta@example.com', get_echo( 'do_action', array( 'manage_wprag_lead_posts_custom_column', 'wprag_email', $id ) ), 'From the meta, not the title.' );
+		$this->assertSame( 'wprag_email', apply_filters( 'list_table_primary_column', 'title', 'edit-wprag_lead' ) );
+		$this->assertSame( 'title', apply_filters( 'list_table_primary_column', 'title', 'edit-post' ) );
 		$this->assertStringContainsString( 'href="' . esc_url( home_url( '/pricing/?a=1' ) ) . '"', get_echo( 'do_action', array( 'manage_wprag_lead_posts_custom_column', 'wprag_page', $id ) ) );
 
 		$this->log_in( 'administrator' );
@@ -458,9 +478,68 @@ class WPRAG_Leads_Test extends WPRAG_TestCase {
 			explode( "\n", trim( substr( $csv, 3 ) ) )
 		);
 		$this->assertCount( 3, $rows );
-		$this->assertSame( array( 'Name', 'Email', 'Page', 'Conversation', 'Date (UTC)' ), $rows[0] );
+		$this->assertSame( array( 'Name', 'Email', 'Page', 'Conversation', 'Date (UTC)', 'Consent' ), $rows[0] );
 		$this->assertSame( array( "'=1+1", 'anna@example.com', home_url( '/pricing/?a=1' ), self::CID ), array_slice( $rows[1], 0, 4 ) );
-		$this->assertSame( array( 'Bo "B", Jr \\', "'=bo@example.com", '', '', $this->meta( $second, 'consent_at' ) ), $rows[2] );
+		$this->assertSame( array( 'Bo "B", Jr \\', "'=bo@example.com", '', '', $this->meta( $second, 'consent_at' ), 'I agree to be contacted about my enquiry.' ), $rows[2] );
+	}
+
+	public function test_formulas_after_a_separator_inside_a_cell_are_neutralized() {
+		foreach ( array( ';', "\t", "\r", "\n" ) as $separator ) {
+			foreach ( array( '=', '+', '-', '@' ) as $start ) {
+				$this->assertSame( "x$separator'{$start}1", Leads::csv_cell( "x$separator{$start}1" ) );
+			}
+		}
+		$this->assertSame( "x;'\"=1", Leads::csv_cell( 'x;"=1' ) );
+		$this->assertSame( "'=a;'=b", Leads::csv_cell( '=a;=b' ) );
+		$this->assertSame( 'a; b = c;d', Leads::csv_cell( 'a; b = c;d' ) );
+	}
+
+	public function test_the_written_file_has_no_formula_after_a_semicolon() {
+		$this->lead(
+			array(
+				'name'     => 'x;=1+1;y',
+				'page_url' => home_url( '/?a;=1+1;b' ),
+			)
+		);
+		$this->lead(
+			array(
+				'name'  => "x;=cmd|'/Ccalc'!A0;y",
+				'email' => 'bo@example.com',
+			)
+		);
+		$id = $this->lead( array( 'email' => 'cy@example.com' ) );
+		update_post_meta( $id, '_wprag_name', "a\tb\r\n=c" );
+		$this->log_in( 'administrator' );
+
+		$csv = $this->download();
+
+		$this->assertStringContainsString( "x;'=1+1;y,anna@example.com", $csv );
+		$this->assertStringContainsString( "/?a;'=1+1;b,", $csv );
+		// fputcsv() does not quote this one, so only the added quote marks protect it.
+		$this->assertStringContainsString( "\nx;'=cmd|'/Ccalc'!A0;y,bo@example.com,", $csv );
+		$this->assertStringContainsString( '"a b  =c",', $csv );
+		$this->assertDoesNotMatchRegularExpression( '/[;\t\r\n][=+\-@]/', $csv );
+	}
+
+	public function test_the_consent_text_is_stored_with_the_lead() {
+		Options::update( array( 'lead_consent_text' => "Call me & 'write' to me." ) );
+		$first = $this->lead();
+		$this->assertSame( "Call me & 'write' to me.", $this->meta( $first, 'consent_text' ) );
+
+		Options::update( array( 'lead_consent_text' => 'Newer text.' ) );
+		$this->assertSame( "Call me & 'write' to me.", $this->meta( $first, 'consent_text' ) );
+		$this->assertSame( $first, $this->lead() );
+		$this->assertSame( 'Newer text.', $this->meta( $first, 'consent_text' ) );
+	}
+
+	public function test_a_repeat_lead_that_cannot_be_written_is_not_reported_as_sent() {
+		$nonce = $this->open();
+		$this->assertSame( 201, $this->post( $nonce, $this->fields() )->get_status() );
+		// Unchanged values are not a failure.
+		$this->assertSame( 201, $this->post( $nonce, $this->fields() )->get_status() );
+
+		add_filter( 'update_post_metadata', static fn( $check, $id, $key ) => '_wprag_name' === $key ? false : $check, 10, 3 );
+		$this->assert_error( 'wprag_storage_failed', 500, $this->post( $nonce, $this->fields( array( 'name' => 'Anna B' ) ) ) );
 	}
 
 	public function test_export_reads_past_one_batch() {

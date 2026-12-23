@@ -168,6 +168,7 @@ class WPRAG_Widget_Test extends WPRAG_TestCase {
 				'privacyUrl'    => 'https://example.test/privacy',
 				'leadAfter'     => 2,
 				'leadSkippable' => false,
+				'consentText'   => 'I agree to be contacted about my enquiry.',
 				'locale'        => 'en-US',
 				'isRtl'         => false,
 			),
@@ -181,7 +182,7 @@ class WPRAG_Widget_Test extends WPRAG_TestCase {
 	public function test_the_lead_form_has_its_texts() {
 		$strings = $this->config()['strings'];
 
-		foreach ( array( 'title', 'name', 'email', 'consent', 'send', 'skip', 'thanks', 'locked', 'name_error', 'email_error', 'consent_error', 'failed' ) as $text ) {
+		foreach ( array( 'title', 'name', 'email', 'send', 'skip', 'thanks', 'locked', 'name_error', 'email_error', 'consent_error', 'failed', 'rate_limited' ) as $text ) {
 			$this->assertNotEmpty( $strings[ 'lead_' . $text ] ?? '', $text );
 		}
 	}

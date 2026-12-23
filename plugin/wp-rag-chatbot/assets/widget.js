@@ -31,7 +31,7 @@
 	const store = core.createStore( sessionStorageOrNull(), 'wprag_chat:' + config.restUrl );
 	const phone = window.matchMedia( '(max-width: 480px)' );
 
-	// The conversation: { cid, messages, answered, lead }, as WPRAGCore.createStore keeps it.
+	// The conversation: { cid, messages, answered, lead, leadFailures }, as WPRAGCore.createStore keeps it.
 	let state = null;
 	// The elements, set when the panel is first built.
 	let ui = null;
@@ -630,9 +630,9 @@
 
 	/* The lead form */
 
-	// While a form that cannot be skipped is waiting, no new question can be asked.
+	// While a form that cannot be skipped is waiting, no new question can be asked, unless sending it keeps failing.
 	function isLocked() {
-		return null !== lead && ! config.leadSkippable;
+		return core.isComposerLocked( null !== lead, config.leadSkippable, state.leadFailures );
 	}
 
 	// The input, or what stands in for it while it is off. A disabled element cannot take the focus.
@@ -648,8 +648,7 @@
 
 	// Shows the form once enough questions are answered, unless it was sent or skipped before.
 	function maybeShowLead() {
-		const due = config.leadAfter > 0 && state.answered >= config.leadAfter;
-		if ( lead || ! due || 'sent' === state.lead || 'skipped' === state.lead ) {
+		if ( lead || ! core.isLeadDue( state.answered, config.leadAfter, state.lead ) ) {
 			return;
 		}
 		const active = shadow.activeElement;
@@ -685,7 +684,10 @@
 			row.append( label, input );
 		}
 		row.append( error );
-		return { row, input, error, errorText };
+		const field = { row, input, error, errorText };
+		// What was wrong may not be any more.
+		input.addEventListener( 'input', () => markField( field, false ) );
+		return field;
 	}
 
 	function buildLead() {
@@ -699,7 +701,7 @@
 		const fields = {
 			name: buildField( 'name', 'text', strings.lead_name, strings.lead_name_error ),
 			email: buildField( 'email', 'email', strings.lead_email, strings.lead_email_error ),
-			consent: buildField( 'consent', 'checkbox', config.privacyText || strings.lead_consent, strings.lead_consent_error ),
+			consent: buildField( 'consent', 'checkbox', config.consentText, strings.lead_consent_error ),
 		};
 		fields.name.input.maxLength = 100;
 		fields.email.input.maxLength = 254;
@@ -802,7 +804,8 @@
 		}
 		setSending( form, false );
 
-		if ( 201 === answer.status ) {
+		const outcome = core.leadOutcome( answer.status, answer.body );
+		if ( 'sent' === outcome.type ) {
 			const hadFocus = form.element.contains( shadow.activeElement );
 			const thanks = el( 'p', 'lead-thanks', strings.lead_thanks );
 			form.element.replaceChildren( thanks );
@@ -814,14 +817,15 @@
 			return;
 		}
 
-		const code = answer.body && answer.body.code;
-		const field = 'wprag_bad_request' === code && answer.body.data && answer.body.data.field;
-		if ( [ 'name', 'email', 'consent' ].includes( field ) ) {
-			markField( form.fields[ field ], true );
-			form.fields[ field ].input.focus();
+		if ( 'field' === outcome.type ) {
+			markField( form.fields[ outcome.field ], true );
+			form.fields[ outcome.field ].input.focus();
 			return;
 		}
-		form.error.textContent = 'wprag_rate_limited' === code ? strings.rate_limited : strings.lead_failed;
+		form.error.textContent = 'rate_limited' === outcome.type ? strings.lead_rate_limited : strings.lead_failed;
+		state.leadFailures++;
+		store.save( state );
+		updateControls();
 	}
 
 	/* Asking */

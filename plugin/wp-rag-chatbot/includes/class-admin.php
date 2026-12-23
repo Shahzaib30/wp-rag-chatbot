@@ -873,6 +873,7 @@ final class Admin {
 			)
 		);
 		self::checkbox_row( 'lead_skippable', __( 'Skipping', 'wp-rag-chatbot' ), __( 'Visitors may skip the lead form', 'wp-rag-chatbot' ), $settings['lead_skippable'] );
+		self::input_row( 'lead_consent_text', __( 'Consent text', 'wp-rag-chatbot' ), 'text', $settings['lead_consent_text'], array( 'maxlength' => 300 ) );
 		self::close_section();
 	}
 

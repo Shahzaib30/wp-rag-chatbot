@@ -84,6 +84,7 @@ final class Widget {
 			'privacyUrl'    => $options['privacy_url'],
 			'leadAfter'     => $options['lead_after'],
 			'leadSkippable' => $options['lead_skippable'],
+			'consentText'   => self::plain( $options['lead_consent_text'] ),
 			'locale'        => str_replace( '_', '-', determine_locale() ),
 			'isRtl'         => is_rtl(),
 			'strings'       => self::strings(),
@@ -139,7 +140,6 @@ final class Widget {
 			'lead_title'         => __( 'Leave your name and email address', 'wp-rag-chatbot' ),
 			'lead_name'          => __( 'Name', 'wp-rag-chatbot' ),
 			'lead_email'         => __( 'Email', 'wp-rag-chatbot' ),
-			'lead_consent'       => __( 'I agree that my name and email address are stored.', 'wp-rag-chatbot' ),
 			'lead_send'          => __( 'Send details', 'wp-rag-chatbot' ),
 			'lead_skip'          => __( 'No thanks', 'wp-rag-chatbot' ),
 			'lead_thanks'        => __( 'Thank you. Your details have been sent.', 'wp-rag-chatbot' ),
@@ -148,6 +148,7 @@ final class Widget {
 			'lead_email_error'   => __( 'Enter a valid email address.', 'wp-rag-chatbot' ),
 			'lead_consent_error' => __( 'Tick the box to agree before sending.', 'wp-rag-chatbot' ),
 			'lead_failed'        => __( 'Your details could not be sent. Please try again.', 'wp-rag-chatbot' ),
+			'lead_rate_limited'  => __( 'Too many attempts. Please try again later.', 'wp-rag-chatbot' ),
 		);
 	}
 }

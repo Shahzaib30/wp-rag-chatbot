@@ -299,7 +299,7 @@ function memory( initial ) {
 	};
 }
 
-const FRESH = { cid: null, messages: [], answered: 0, lead: null };
+const FRESH = { cid: null, messages: [], answered: 0, lead: null, leadFailures: 0 };
 
 test( 'store: saves and loads', () => {
 	const store = core.createStore( memory(), 'k' );
@@ -309,6 +309,7 @@ test( 'store: saves and loads', () => {
 		messages: [ { role: 'user', text: 'hi', sources: [] }, { role: 'assistant', text: 'yo [1]', sources: SOURCES } ],
 		answered: 1,
 		lead: 'skipped',
+		leadFailures: 1,
 	};
 	store.save( state );
 	assert.deepEqual( store.load(), state );
@@ -360,4 +361,52 @@ test( 'loads as a classic script that defines window.WPRAGCore', () => {
 	vm.runInNewContext( fs.readFileSync( require.resolve( '../wp-rag-chatbot/assets/widget-core.js' ), 'utf8' ), window );
 	assert.deepEqual( Object.keys( window.WPRAGCore ).sort(), Object.keys( core ).sort() );
 	assert.equal( window.WPRAGCore.safeUrl( 'https://a.test' ), 'https://a.test' );
+} );
+
+test( 'isLeadDue: once enough questions are answered, unless sent or skipped', () => {
+	assert.equal( core.isLeadDue( 2, 3, null ), false );
+	assert.equal( core.isLeadDue( 3, 3, null ), true );
+	assert.equal( core.isLeadDue( 9, 3, null ), true );
+	assert.equal( core.isLeadDue( 9, 0, null ), false );
+	assert.equal( core.isLeadDue( 3, 3, 'sent' ), false );
+	assert.equal( core.isLeadDue( 3, 3, 'skipped' ), false );
+	assert.equal( core.isLeadDue( 3, 3, 'rubbish' ), true );
+} );
+
+test( 'leadOutcome: sent, a wrong field, too many attempts, or something to retry', () => {
+	const bad = ( field ) => ( { code: 'wprag_bad_request', data: { field } } );
+	assert.deepEqual( core.leadOutcome( 201, { ok: true } ), { type: 'sent' } );
+	[ 'name', 'email', 'consent' ].forEach( ( field ) => assert.deepEqual( core.leadOutcome( 400, bad( field ) ), { type: 'field', field } ) );
+	assert.deepEqual( core.leadOutcome( 429, { code: 'wprag_rate_limited' } ), { type: 'rate_limited' } );
+	assert.deepEqual( core.leadOutcome( undefined, { code: 'wprag_rate_limited' } ), { type: 'rate_limited' } );
+	[
+		[ 400, bad( 'cid' ) ],
+		[ 400, { code: 'wprag_bad_request' } ],
+		[ 403, { code: 'wprag_bad_nonce' } ],
+		[ 500, { code: 'wprag_storage_failed' } ],
+		[ 503, null ],
+		[ 200, { ok: true } ],
+		[ undefined, undefined ],
+	].forEach( ( [ status, body ] ) => assert.deepEqual( core.leadOutcome( status, body ), { type: 'retry' }, String( status ) ) );
+} );
+
+test( 'isComposerLocked: only a waiting form that cannot be skipped, until it has failed three times', () => {
+	assert.equal( core.isComposerLocked( true, false, 0 ), true );
+	assert.equal( core.isComposerLocked( true, false, 2 ), true );
+	assert.equal( core.isComposerLocked( true, false, 3 ), false );
+	assert.equal( core.isComposerLocked( true, false, 4 ), false );
+	assert.equal( core.isComposerLocked( true, true, 0 ), false );
+	assert.equal( core.isComposerLocked( false, false, 0 ), false );
+} );
+
+test( 'store: keeps the count of failed lead sends, and only a sensible one', () => {
+	let saved = null;
+	const store = core.createStore( { getItem: () => saved, setItem: ( key, value ) => ( saved = value ) }, 'k' );
+	assert.equal( store.load().leadFailures, 0 );
+	store.save( { messages: [], leadFailures: 2 } );
+	assert.equal( store.load().leadFailures, 2 );
+	[ -1, '3', 1.5, null ].forEach( ( leadFailures ) => {
+		saved = JSON.stringify( { messages: [], leadFailures } );
+		assert.equal( store.load().leadFailures, 0, String( leadFailures ) );
+	} );
 } );

@@ -26,6 +26,10 @@ final class Plugin {
 		Post_Watcher::register();
 		Indexer::register();
 		Privacy::register();
+		// Absent from a WordPress.org build, which may not update itself.
+		if ( class_exists( Updater::class ) ) {
+			Updater::register();
+		}
 		register_deactivation_hook( WPRAG_FILE, array( self::class, 'deactivate' ) );
 	}
 

@@ -93,6 +93,7 @@ final class Privacy {
 					self::row( __( 'Email', 'wp-rag-chatbot' ), esc_html( get_post_meta( $id, '_wprag_email', true ) ) ),
 					self::row( __( 'Page', 'wp-rag-chatbot' ), (string) get_post_meta( $id, '_wprag_page_url', true ) ),
 					self::row( __( 'Date (UTC)', 'wp-rag-chatbot' ), (string) get_post_meta( $id, '_wprag_consent_at', true ) ),
+					self::row( __( 'Consent', 'wp-rag-chatbot' ), esc_html( get_post_meta( $id, '_wprag_consent_text', true ) ) ),
 				),
 			);
 

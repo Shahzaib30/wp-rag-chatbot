@@ -246,7 +246,7 @@ final class Rest {
 
 		$id = Leads::create( $lead );
 		if ( is_wp_error( $id ) ) {
-			return new WP_Error( 'wprag_not_saved', __( 'Your details could not be saved. Please try again.', 'wp-rag-chatbot' ), array( 'status' => 500 ) );
+			return new WP_Error( 'wprag_storage_failed', __( 'Your details could not be saved. Please try again.', 'wp-rag-chatbot' ), array( 'status' => 500 ) );
 		}
 
 		return new WP_REST_Response( array( 'ok' => true ), 201 );
