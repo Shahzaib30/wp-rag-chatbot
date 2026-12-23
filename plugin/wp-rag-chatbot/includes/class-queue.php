@@ -71,25 +71,22 @@ final class Queue {
 	 * Queues an upsert for every published, password-free post of the given types that are public.
 	 *
 	 * @param string[] $post_types Post type names.
-	 * @return int The number of posts.
+	 * @return int|false The number of posts, or false when the database failed: some or all are not queued.
 	 */
-	public static function enqueue_all( array $post_types ): int {
+	public static function enqueue_all( array $post_types ): int|false {
 		global $wpdb;
 
-		$types = array_values( array_intersect( $post_types, Post_Watcher::public_types() ) );
-		if ( array() === $types ) {
+		$where = self::indexable_where( $post_types );
+		if ( null === $where ) {
 			return 0;
 		}
 
-		$now          = self::now();
-		$version      = self::new_version();
-		$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
-		$where        = $wpdb->prepare( "post_status = 'publish' AND LENGTH( post_password ) = 0 AND post_type IN ( {$placeholders} )", $types ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
-
-		$wpdb->query(
+		$now      = self::now();
+		$version  = self::new_version();
+		$inserted = $wpdb->query(
 			$wpdb->prepare(
 				"INSERT INTO %i (post_id, action, status, attempts, next_attempt_at, last_error, updated_at, version)
-				SELECT ID, 'upsert', 'pending', 0, %s, '', %s, %d FROM %i WHERE {$where}" // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared above.
+				SELECT ID, 'upsert', 'pending', 0, %s, '', %s, %d FROM %i WHERE {$where}" // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared in indexable_where().
 				. " ON DUPLICATE KEY UPDATE action = 'upsert', status = 'pending', attempts = 0, next_attempt_at = %s, last_error = '', updated_at = %s, version = %d",
 				Schema::table( 'queue' ),
 				$now,
@@ -101,11 +98,52 @@ final class Queue {
 				$version
 			)
 		);
+		if ( false === $inserted ) {
+			return false;
+		}
 
 		Indexer::schedule();
 
 		// Affected rows would count an overwritten row twice.
-		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE {$where}", $wpdb->posts ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared above.
+		return self::count_indexable( $post_types ) ?? false;
+	}
+
+	/**
+	 * Counts the published, password-free posts of the given types that are public.
+	 *
+	 * @param string[] $post_types Post type names.
+	 * @return int|null Null when the database failed.
+	 */
+	public static function count_indexable( array $post_types ): ?int {
+		global $wpdb;
+
+		$where = self::indexable_where( $post_types );
+		if ( null === $where ) {
+			return 0;
+		}
+
+		$count = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE {$where}", $wpdb->posts ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared in indexable_where().
+
+		return null === $count ? null : (int) $count;
+	}
+
+	/**
+	 * The prepared condition for posts that may be in the index.
+	 *
+	 * @param string[] $post_types Post type names.
+	 * @return string|null Null when none of the types is public.
+	 */
+	private static function indexable_where( array $post_types ): ?string {
+		global $wpdb;
+
+		$types = array_values( array_intersect( $post_types, Post_Watcher::public_types() ) );
+		if ( array() === $types ) {
+			return null;
+		}
+
+		$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
+
+		return $wpdb->prepare( "post_status = 'publish' AND LENGTH( post_password ) = 0 AND post_type IN ( {$placeholders} )", $types ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
 	}
 
 	/**
@@ -196,14 +234,14 @@ final class Queue {
 	 * Returns the pending rows whose time has come: deletes first, then the oldest.
 	 *
 	 * @param int $limit The most to return.
-	 * @return object[] Rows with post_id, action, attempts and version, all strings.
+	 * @return object[] Rows with post_id, action, attempts, next_attempt_at, last_error and version, all strings.
 	 */
 	public static function due( int $limit = 20 ): array {
 		global $wpdb;
 
 		return $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT post_id, action, attempts, version FROM %i WHERE status = 'pending' AND next_attempt_at <= %s
+				"SELECT post_id, action, attempts, next_attempt_at, last_error, version FROM %i WHERE status = 'pending' AND next_attempt_at <= %s
 				ORDER BY action = 'delete' DESC, updated_at, post_id LIMIT %d",
 				Schema::table( 'queue' ),
 				self::now(),
@@ -247,20 +285,57 @@ final class Queue {
 	 */
 	public static function mark_retry( array $rows, string $error ): void {
 		foreach ( $rows as $row ) {
-			$attempts = min( (int) $row->attempts + 1, self::MAX_ATTEMPTS );
-			$delay    = self::DELAYS[ min( $attempts, count( self::DELAYS ) ) - 1 ];
-
-			self::change(
-				$row,
-				array(
-					'status'          => 'delete' !== $row->action && $attempts > count( self::DELAYS ) ? 'failed' : 'pending',
-					'attempts'        => $attempts,
-					'next_attempt_at' => gmdate( 'Y-m-d H:i:s', time() + $delay ),
-					'last_error'      => self::clip( $error ),
-					'updated_at'      => self::now(),
-				)
-			);
+			self::change( $row, self::after_failure( $row, $error ) + array( 'updated_at' => self::now() ) );
 		}
+	}
+
+	/**
+	 * Counts an attempt before it is made, for work that may end the process. Any outcome recorded later
+	 * overwrites this, and without one it stands as a failure.
+	 *
+	 * @param object $row   A row as due() returned it. It is not changed, so it still counts the attempts before.
+	 * @param string $error What to show if nothing else is recorded.
+	 * @return int|false 1, 0 if the post was queued again since, or false when the database failed.
+	 */
+	public static function begin_attempt( object $row, string $error ): int|false {
+		return self::change( $row, self::after_failure( $row, $error ) );
+	}
+
+	/**
+	 * Puts a row back as due() returned it, if nothing was recorded since begin_attempt().
+	 *
+	 * @param object $row   The row.
+	 * @param string $error The error given to begin_attempt().
+	 */
+	public static function undo_attempt( object $row, string $error ): void {
+		self::change(
+			$row,
+			array(
+				'status'          => 'pending',
+				'attempts'        => (int) $row->attempts,
+				'next_attempt_at' => $row->next_attempt_at,
+				'last_error'      => $row->last_error,
+			),
+			array( 'last_error' => $error )
+		);
+	}
+
+	/**
+	 * What a row becomes after one more failure.
+	 *
+	 * @param object $row   A row as due() returned it.
+	 * @param string $error What went wrong.
+	 */
+	private static function after_failure( object $row, string $error ): array {
+		$attempts = min( (int) $row->attempts + 1, self::MAX_ATTEMPTS );
+		$delay    = self::DELAYS[ min( $attempts, count( self::DELAYS ) ) - 1 ];
+
+		return array(
+			'status'          => 'delete' !== $row->action && $attempts > count( self::DELAYS ) ? 'failed' : 'pending',
+			'attempts'        => $attempts,
+			'next_attempt_at' => gmdate( 'Y-m-d H:i:s', time() + $delay ),
+			'last_error'      => self::clip( $error ),
+		);
 	}
 
 	/**
@@ -294,8 +369,6 @@ final class Queue {
 	public static function retry_failed( ?int $post_id = null ): int {
 		global $wpdb;
 
-		Indexer::schedule();
-
 		$now    = self::now();
 		$values = array(
 			'status'          => 'pending',
@@ -310,7 +383,10 @@ final class Queue {
 			$where['post_id'] = $post_id;
 		}
 
-		return (int) $wpdb->update( Schema::table( 'queue' ), $values, $where );
+		$changed = (int) $wpdb->update( Schema::table( 'queue' ), $values, $where );
+		Indexer::schedule();
+
+		return $changed;
 	}
 
 	/**
@@ -380,11 +456,13 @@ final class Queue {
 	 *
 	 * @param object $row    A row as due() returned it.
 	 * @param array  $values New values by column.
+	 * @param array  $also   More values the row must have, by column.
+	 * @return int|false The number of rows changed, or false when the database failed.
 	 */
-	private static function change( object $row, array $values ): void {
+	private static function change( object $row, array $values, array $also = array() ): int|false {
 		global $wpdb;
 
-		$wpdb->update( Schema::table( 'queue' ), $values, self::unchanged( $row ), null, array( '%d', '%d' ) );
+		return $wpdb->update( Schema::table( 'queue' ), $values, self::unchanged( $row ) + $also, null, array( '%d', '%d', '%s' ) );
 	}
 
 	/**

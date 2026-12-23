@@ -544,14 +544,9 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 		Indexer::start_full_run();
 		Indexer::run_batch();
 
-		$this->assertSame(
-			array(
-				$hidden => 'delete',
-				$open   => 'upsert',
-			),
-			$this->sent( 1 )
-		);
-		$this->assertSame( array( (string) $open ), $this->requests[2]['body']['valid_ids'] );
+		$this->assertSame( array( $hidden => 'delete' ), $this->sent( 1 ) );
+		$this->assertSame( array( $open => 'upsert' ), $this->sent( 2 ) );
+		$this->assertSame( array( (string) $open ), $this->requests[3]['body']['valid_ids'] );
 	}
 
 	public function test_finish_is_not_sent_while_rows_are_pending_or_over_50000_ids() {
@@ -574,7 +569,7 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 
 		// One fewer is allowed.
 		$wpdb->delete( Schema::table( 'queue' ), array( 'post_id' => 1 ) );
-		update_option( 'wprag_full_run', array( 'started' => time() ) );
+		update_option( 'wprag_full_run', array( 'started' => time() ), false );
 		Indexer::maybe_finish_run();
 		$this->assertCount( 50000, $this->requests[0]['body']['valid_ids'] );
 	}
@@ -590,7 +585,7 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 		$this->assertFalse( get_option( 'wprag_full_run' ) );
 
 		// Nor when it is not known how many the run queued.
-		update_option( 'wprag_full_run', array( 'started' => time() ) );
+		update_option( 'wprag_full_run', array( 'started' => time() ), false );
 		Indexer::maybe_finish_run();
 		$this->assertCount( 1, $this->requests );
 
@@ -607,7 +602,8 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 			array(
 				'started' => time(),
 				'queued'  => 0,
-			)
+			),
+			false
 		);
 		$break      = static fn( $query ) => str_contains( $query, 'wprag_queue' ) ? 'SELECT broken FROM' : $query;
 		$suppressed = $wpdb->suppress_errors( true );
@@ -619,13 +615,270 @@ class WPRAG_Indexer_Test extends WPRAG_TestCase {
 		$this->assertNotFalse( get_option( 'wprag_full_run' ) );
 
 		delete_option( 'wprag_full_run' );
-		$break = static fn( $query ) => str_starts_with( $query, 'SELECT COUNT' ) ? 'SELECT broken FROM' : $query;
+		$break  = static fn( $query ) => str_starts_with( $query, 'SELECT COUNT' ) ? 'SELECT broken FROM' : $query;
 		add_filter( 'query', $break );
-		Indexer::start_full_run();
+		$result = Indexer::start_full_run();
 		remove_filter( 'query', $break );
 		$wpdb->suppress_errors( $suppressed );
 
+		$this->assertWPError( $result );
 		$this->assertFalse( get_option( 'wprag_full_run' ) );
+	}
+
+	/**
+	 * Runs a function while queries that match are broken, as by a lock timeout.
+	 *
+	 * @param string   $pattern  A regular expression.
+	 * @param callable $callback The function.
+	 */
+	private function with_broken_queries( string $pattern, callable $callback ): mixed {
+		global $wpdb;
+		$break      = static fn( $query ) => preg_match( $pattern, $query ) ? 'SELECT broken FROM' : $query;
+		$suppressed = $wpdb->suppress_errors( true );
+		add_filter( 'query', $break );
+		try {
+			return $callback();
+		} finally {
+			remove_filter( 'query', $break );
+			$wpdb->suppress_errors( $suppressed );
+		}
+	}
+
+	public function test_a_failed_queue_insert_opens_no_run_and_closes_an_older_one() {
+		$old = $this->posts( 1 )[0];
+		Indexer::run_batch();
+		$this->posts( 2 );
+		Queue::forget_all();
+		Queue::enqueue( $old, 'upsert' );
+		Queue::mark_sent( Queue::due() );
+		update_option(
+			'wprag_full_run',
+			array(
+				'started' => time() - 60,
+				'queued'  => 1,
+			),
+			false
+		);
+
+		$result = $this->with_broken_queries( '/^INSERT INTO .*wprag_queue/s', array( Indexer::class, 'start_full_run' ) );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'wprag_queue_failed', $result->get_error_code() );
+		$this->assertFalse( get_option( 'wprag_full_run' ) );
+		Indexer::run_batch();
+		$this->assertCount( 1, $this->requests );
+	}
+
+	public function test_a_list_shorter_than_the_indexable_posts_is_never_sent() {
+		global $wpdb;
+		$ids = $this->posts( 3 );
+		Indexer::start_full_run();
+		$wpdb->delete( Schema::table( 'queue' ), array( 'post_id' => $ids[1] ) );
+
+		Indexer::run_batch();
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertFalse( get_option( 'wprag_full_run' ) );
+		$this->assertSame( 'incomplete_list', get_option( 'wprag_last_index_error' ) );
+	}
+
+	public function test_posts_the_filter_skips_do_not_make_the_list_incomplete() {
+		list( $skipped, $kept ) = $this->posts( 2 );
+		add_filter( 'wprag_document', static fn( $document, $post ) => $post->ID === $skipped ? null : $document, 10, 2 );
+		Indexer::start_full_run();
+
+		Indexer::run_batch();
+
+		$this->assertCount( 2, $this->requests );
+		$this->assertSame( array( (string) $kept ), $this->requests[1]['body']['valid_ids'] );
+	}
+
+	public function test_a_run_opened_by_another_process_is_seen_and_finished() {
+		global $wpdb;
+		$this->posts( 1 );
+		Indexer::run_batch();
+		// This process has looked before and remembers that there is none.
+		$this->assertFalse( get_option( 'wprag_full_run' ) );
+		$wpdb->insert(
+			$wpdb->options,
+			array(
+				'option_name'  => 'wprag_full_run',
+				'option_value' => 'a:2:{s:7:"started";i:1;s:6:"queued";i:1;}',
+				'autoload'     => 'off',
+			)
+		);
+
+		do_action( Indexer::HOOK );
+
+		$this->assertSame( '/v1/ingest/finish', $this->requests[1]['path'] );
+		$this->assertNull( $wpdb->get_var( "SELECT option_value FROM $wpdb->options WHERE option_name = 'wprag_full_run'" ) );
+	}
+
+	public function test_a_run_started_during_finish_stays_open() {
+		$this->posts( 1 );
+		Indexer::start_full_run();
+		$this->backend = static function ( $request ) {
+			if ( '/v1/ingest/finish' === $request['path'] ) {
+				Indexer::start_full_run();
+			}
+			return null;
+		};
+
+		Indexer::run_batch();
+		$this->assertCount( 2, $this->requests );
+		$this->assertNotFalse( get_option( 'wprag_full_run' ) );
+
+		$this->backend = null;
+		Indexer::run_batch();
+		$this->assertCount( 4, $this->requests );
+		$this->assertFalse( get_option( 'wprag_full_run' ) );
+	}
+
+	public function test_due_deletes_are_sent_before_anything_is_rendered() {
+		$id     = $this->posts( 1, array( 'post_content' => '[boom]' ) )[0];
+		$events = array();
+		add_shortcode(
+			'boom',
+			static function () use ( &$events ) {
+				$events[] = 'render';
+				return 'x';
+			}
+		);
+		Queue::enqueue( 999999, 'delete' );
+		$this->backend = static function ( $request ) use ( &$events ) {
+			$events[] = $request['body']['documents'][0]['action'];
+			return null;
+		};
+
+		$this->assert_result( 2, 0, 0, null, Indexer::run_batch() );
+
+		$this->assertSame( array( 'delete', 'render', 'upsert' ), $events );
+		$this->assertSame( array( 999999 => 'delete' ), $this->sent( 0 ) );
+		$this->assertSame( array( $id => 'upsert' ), $this->sent( 1 ) );
+	}
+
+	public function test_the_attempt_is_recorded_before_rendering() {
+		$id   = $this->posts( 1, array( 'post_content' => '[boom]' ) )[0];
+		$seen = null;
+		add_shortcode(
+			'boom',
+			function () use ( &$seen, $id ) {
+				$seen = $this->row( $id );
+				return 'x';
+			}
+		);
+
+		Indexer::run_batch();
+
+		$this->assertSame( '1', $seen->attempts );
+		$this->assertSame( 'pending', $seen->status );
+		$this->assertSame( 'render_interrupted', $seen->last_error );
+		$this->assertGreaterThan( time() + 30, strtotime( $seen->next_attempt_at . ' UTC' ) );
+		$this->assertSame( 'sent', $this->row( $id )->status );
+		$this->assertSame( '0', $this->row( $id )->attempts );
+		$this->assertSame( '', $this->row( $id )->last_error );
+	}
+
+	public function test_a_page_that_was_interrupted_is_rendered_alone_and_fails_in_the_end() {
+		global $wpdb;
+		list( $suspect, $second, $third ) = $this->posts( 3 );
+		$wpdb->update(
+			Schema::table( 'queue' ),
+			array(
+				'attempts'   => 4,
+				'last_error' => 'render_interrupted',
+			),
+			array( 'post_id' => $second )
+		);
+
+		$this->assert_result( 1, 0, 2, null, Indexer::run_batch() );
+		$this->assertSame( array( $suspect => 'upsert' ), $this->sent( 0 ) );
+
+		$seen = null;
+		add_filter(
+			'the_content',
+			function ( $content ) use ( &$seen, $second ) {
+				$seen ??= $this->row( $second );
+				return $content;
+			}
+		);
+		$this->assert_result( 1, 0, 1, null, Indexer::run_batch() );
+		$this->assertSame( array( $second => 'upsert' ), $this->sent( 1 ) );
+		// Had the process died here, that was the last attempt.
+		$this->assertSame( 'failed', $seen->status );
+		$this->assertSame( 'sent', $this->row( $second )->status );
+
+		$this->assert_result( 1, 0, 0, null, Indexer::run_batch() );
+		$this->assertSame( array( $third => 'upsert' ), $this->sent( 2 ) );
+	}
+
+	public function test_a_document_left_for_the_next_batch_keeps_its_row_as_it_was() {
+		add_shortcode( 'big', fn( $atts ) => str_repeat( 'x', (int) $atts['size'] ) );
+		$ids    = $this->posts( 2, array( 'post_content' => '[big size=3000000]' ) );
+		$before = $this->row( $ids[1] );
+
+		$this->assert_result( 1, 0, 1, null, Indexer::run_batch() );
+
+		$this->assertEquals( $before, $this->row( $ids[1] ) );
+	}
+
+	public function test_a_batch_that_takes_long_to_build_is_sent_as_far_as_it_is() {
+		$seconds = new ReflectionProperty( Indexer::class, 'build_seconds' );
+		$normal  = $seconds->getValue();
+		$this->assertSame( 10, $normal );
+		$ids = $this->posts( 2 );
+
+		$seconds->setValue( null, 0 );
+		try {
+			$this->assert_result( 1, 0, 1, null, Indexer::run_batch() );
+		} finally {
+			$seconds->setValue( null, $normal );
+		}
+
+		$this->assertSame( array( $ids[0] => 'upsert' ), $this->sent() );
+		$this->assertSame( '0', $this->row( $ids[1] )->attempts );
+	}
+
+	public function test_the_shutdown_handler_releases_only_our_lock() {
+		$this->posts( 1, array( 'post_content' => '[boom]' ) );
+		$after = false;
+		// As when the page ends the process.
+		add_shortcode(
+			'boom',
+			function () use ( &$after ) {
+				$this->assertNotNull( $this->lock_value() );
+				Indexer::release_on_shutdown();
+				$after = $this->lock_value();
+				return 'x';
+			}
+		);
+
+		Indexer::run_batch();
+		$this->assertNull( $after );
+
+		$this->set_lock( time() );
+		Indexer::release_on_shutdown();
+		$this->assertNotNull( $this->lock_value() );
+	}
+
+	public function test_a_post_that_cannot_be_read_is_retried_not_deleted() {
+		$id = $this->posts( 1 )[0];
+		wp_cache_delete( $id, 'posts' );
+
+		$this->with_broken_queries( "/FROM \\w+posts WHERE ID = $id LIMIT 1/", array( Indexer::class, 'run_batch' ) );
+
+		$this->assertSame( array(), $this->requests );
+		$this->assertSame( 'upsert', $this->row( $id )->action );
+		$this->assertSame( 'pending', $this->row( $id )->status );
+		$this->assertSame( 'wprag_database_error', $this->row( $id )->last_error );
+
+		// The same when only the check before sending cannot read it.
+		$this->make_due();
+		get_post( $id );
+		$this->with_broken_queries( "/FROM \\w+posts WHERE ID = $id LIMIT 1/", array( Indexer::class, 'run_batch' ) );
+
+		$this->assertSame( array(), $this->requests );
+		$this->assertSame( '2', $this->row( $id )->attempts );
 	}
 
 	public function test_a_failed_finish_is_tried_again_only_if_that_may_help() {

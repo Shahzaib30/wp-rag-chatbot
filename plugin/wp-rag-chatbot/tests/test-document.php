@@ -99,6 +99,16 @@ class WPRAG_Document_Test extends WPRAG_TestCase {
 		$this->assertStringContainsString( 'of the day', $doc['html'] );
 	}
 
+	public function test_text_lost_in_cleaning_is_an_error_not_an_empty_page() {
+		// Only a server without mbstring loses text, so the check is called directly.
+		$check = new ReflectionMethod( Document::class, 'not_lost' );
+		$this->assertSame( '', $check->invoke( null, '', '' ) );
+		$this->assertSame( 'a', $check->invoke( null, 'a', 'a' ) );
+
+		$this->expectException( UnexpectedValueException::class );
+		$check->invoke( null, "\xFF", '' );
+	}
+
 	public function test_filter_can_change_or_skip_a_document() {
 		$post   = $this->post();
 		$answer = null;

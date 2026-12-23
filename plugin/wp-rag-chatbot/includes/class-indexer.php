@@ -34,6 +34,11 @@ final class Indexer {
 	private const LOCK_OPTION = 'wprag_index_lock';
 
 	/**
+	 * The error a row shows when rendering its post ended the process.
+	 */
+	private const INTERRUPTED = 'render_interrupted';
+
+	/**
 	 * After this many seconds without a sign of life a lock is taken over.
 	 */
 	private const LOCK_SECONDS = 300;
@@ -66,6 +71,20 @@ final class Indexer {
 	 * @var int|null
 	 */
 	private static ?int $lock = null;
+
+	/**
+	 * Whether the shutdown function is registered.
+	 *
+	 * @var bool
+	 */
+	private static bool $guarded = false;
+
+	/**
+	 * After this many seconds of rendering a batch is sent as far as it is. A variable only for the tests.
+	 *
+	 * @var int
+	 */
+	private static int $build_seconds = 10;
 
 	/**
 	 * The sites, by id, whose cron event is known to be scheduled.
@@ -142,24 +161,31 @@ final class Indexer {
 	/**
 	 * Queues every post of the selected types. When all are sent, the backend is told to drop the rest.
 	 *
-	 * @return int The number of posts.
+	 * @return int|\WP_Error The number of posts, or wprag_queue_failed: no run is open then.
 	 */
-	public static function start_full_run(): int {
-		global $wpdb;
-
+	public static function start_full_run(): int|\WP_Error {
 		Queue::reconcile();
 		$count = Queue::enqueue_all( (array) Options::get( 'post_types' ) );
-		if ( 0 === $count && '' !== $wpdb->last_error ) {
-			// Not known to be none, and a run of no posts may empty the index.
-			return 0;
+
+		// What this process remembers may be out of date.
+		wp_cache_delete( self::RUN_OPTION, 'options' );
+
+		if ( false === $count ) {
+			// An older run must not end either: the queue may lack posts.
+			delete_option( self::RUN_OPTION );
+
+			return new \WP_Error( 'wprag_queue_failed', __( 'The pages could not be queued. Please try again.', 'wp-rag-chatbot' ) );
 		}
 
 		delete_option( self::ERROR_OPTION );
 		update_option(
 			self::RUN_OPTION,
 			array(
+				// Tells apart two runs started in the same second.
+				'id'      => wp_generate_uuid4(),
 				'started' => time(),
 				'queued'  => $count,
+				'skipped' => 0,
 			),
 			false
 		);
@@ -195,8 +221,7 @@ final class Indexer {
 	 * Ends an open full run once nothing is pending, by sending the ids to keep.
 	 */
 	public static function maybe_finish_run(): void {
-		$run = get_option( self::RUN_OPTION );
-		if ( ! is_array( $run ) || Queue::counts()['pending'] > 0 ) {
+		if ( null === self::read_run() || Queue::counts()['pending'] > 0 ) {
 			return;
 		}
 
@@ -205,20 +230,29 @@ final class Indexer {
 			return;
 		}
 		try {
-			self::finish_run( $run );
+			self::finish_run();
 		} finally {
 			self::release_lock();
 		}
 	}
 
 	/**
-	 * Sends the ids to keep.
-	 *
-	 * @param array $run The open run, as start_full_run() stored it.
+	 * Sends the ids to keep, if they are certain to be complete.
 	 */
-	private static function finish_run( array $run ): void {
+	private static function finish_run(): void {
 		global $wpdb;
 
+		// Read again under the lock: another process may have finished it.
+		$stored = self::read_run();
+		if ( null === $stored ) {
+			return;
+		}
+		$run = (array) maybe_unserialize( $stored );
+
+		$indexable = Queue::count_indexable( (array) Options::get( 'post_types' ) );
+		if ( null === $indexable ) {
+			return;
+		}
 		$ids = Queue::valid_ids();
 		if ( '' !== $wpdb->last_error ) {
 			return;
@@ -226,22 +260,28 @@ final class Indexer {
 
 		// An empty list empties the site's index, so it has to be certain that there is nothing to keep.
 		$unsafe = array() === $ids && 0 !== ( $run['queued'] ?? null );
-		if ( ! $unsafe && count( $ids ) <= self::MAX_VALID_IDS ) {
+		$error  = null;
+		if ( count( $ids ) + (int) ( $run['skipped'] ?? 0 ) < $indexable ) {
+			$error = 'incomplete_list';
+		} elseif ( ! $unsafe && count( $ids ) <= self::MAX_VALID_IDS ) {
 			$client   = Client::from_options();
 			$response = is_wp_error( $client ) ? $client : $client->finish( $ids );
 			if ( is_wp_error( $response ) ) {
 				if ( Client::is_retryable( $response ) ) {
 					return;
 				}
-				update_option( self::ERROR_OPTION, $response->get_error_code(), false );
+				$error = $response->get_error_code();
 			}
 		}
 
-		delete_option( self::RUN_OPTION );
+		// Only this run: another may have been started while the backend answered.
+		if ( self::replace_run( $stored, null ) && null !== $error ) {
+			update_option( self::ERROR_OPTION, $error, false );
+		}
 	}
 
 	/**
-	 * Builds and sends the rows that are due, as many as fit into one request.
+	 * Sends the rows that are due: deletes first, then as many posts as fit into one request.
 	 */
 	private static function send_due(): array {
 		$client = Client::from_options();
@@ -249,59 +289,143 @@ final class Indexer {
 			return self::result( 0, 0, $client->get_error_code() );
 		}
 
-		$items  = array();
-		$failed = 0;
-		$total  = strlen( '{"documents":[]}' );
-
+		$deletes = array();
+		$upserts = array();
 		foreach ( Queue::due( self::BATCH_SIZE ) as $row ) {
-			if ( ! self::renew_lock() ) {
-				return self::result( 0, $failed, 'locked' );
+			if ( 'delete' === $row->action ) {
+				$deletes[] = self::delete_item( $row );
+			} else {
+				$upserts[] = $row;
 			}
+		}
 
-			try {
-				$item = self::item( $row );
-			} catch ( \Throwable $e ) {
-				Queue::mark_failed( $row, 'render_failed' );
-				++$failed;
-				continue;
-			}
-
-			// Encoded as the client does it.
-			$json = json_encode( $item['document'] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- See Client::request().
-			$size = strlen( (string) $json ) + 1;
-			if ( false === $json || $size + strlen( '{"documents":[]}' ) > self::MAX_BYTES ) {
-				Queue::mark_failed( $item['row'], false === $json ? 'wprag_bad_request' : 'too_large' );
-				++$failed;
-				continue;
-			}
-			if ( $total + $size > self::MAX_BYTES ) {
-				break;
-			}
-
-			$items[] = $item;
-			$total  += $size;
-		}//end foreach
-
-		$result            = array() === $items ? self::result( 0, 0 ) : self::send( $client, $items );
-		$result['failed'] += $failed;
+		// On their own and before anything is rendered: a page that ends the process must not hold them up.
+		$result = array() === $deletes ? self::result( 0, 0 ) : self::send( $client, $deletes );
+		if ( null === $result['error'] && array() !== $upserts ) {
+			$result = self::add( $result, self::send_upserts( $client, $upserts ) );
+		}
 
 		return $result;
 	}
 
 	/**
-	 * Makes what a row calls for now: its post's document, or a delete if the post may not be indexed.
+	 * Builds and sends posts. Each row counts the attempt before its post is rendered, so that a page that
+	 * ends the process waits longer each time and fails in the end.
+	 *
+	 * @param Client   $client The client.
+	 * @param object[] $rows   Rows as Queue::due() returned them.
+	 */
+	private static function send_upserts( Client $client, array $rows ): array {
+		$begun  = array();
+		$items  = array();
+		$failed = 0;
+		$total  = strlen( '{"documents":[]}' );
+		$end    = microtime( true ) + self::$build_seconds;
+
+		try {
+			foreach ( $rows as $i => $row ) {
+				// After an interruption nobody knows which page of the batch did it, so each goes alone.
+				$alone = self::INTERRUPTED === $row->last_error || self::INTERRUPTED === $rows[0]->last_error;
+				if ( $i > 0 && ( $alone || microtime( true ) >= $end ) ) {
+					break;
+				}
+				if ( ! self::renew_lock() ) {
+					return self::result( 0, $failed, 'locked' );
+				}
+
+				$recorded = Queue::begin_attempt( $row, self::INTERRUPTED );
+				if ( false === $recorded ) {
+					return self::result( 0, $failed, 'wprag_database_error' );
+				}
+				if ( 0 === $recorded ) {
+					// Queued again meanwhile: the next batch reads what it is now.
+					continue;
+				}
+				$begun[] = $row;
+
+				try {
+					$item = self::item( $row );
+				} catch ( \Throwable $e ) {
+					Queue::mark_failed( $row, 'render_failed' );
+					++$failed;
+					continue;
+				}
+				if ( null === $item ) {
+					Queue::mark_retry( array( $row ), 'wprag_database_error' );
+					continue;
+				}
+
+				// Encoded as the client does it.
+				$json = json_encode( $item['document'] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- See Client::request().
+				$size = strlen( (string) $json ) + 1;
+				if ( false === $json || $size + strlen( '{"documents":[]}' ) > self::MAX_BYTES ) {
+					Queue::mark_failed( $item['row'], false === $json ? 'wprag_bad_request' : 'too_large' );
+					++$failed;
+					continue;
+				}
+				if ( $total + $size > self::MAX_BYTES ) {
+					break;
+				}
+
+				$items[] = $item;
+				$total  += $size;
+			}//end foreach
+
+			$result = array() === $items ? self::result( 0, 0 ) : self::send( $client, $items );
+
+			return self::add( self::result( 0, $failed ), $result );
+		} finally {
+			// Rows without an outcome were not to blame. A new owner of the lock may have begun them itself.
+			if ( self::renew_lock() ) {
+				foreach ( $begun as $row ) {
+					Queue::undo_attempt( $row, self::INTERRUPTED );
+				}
+			}
+		}//end try
+	}
+
+	/**
+	 * Makes what an upsert row calls for now: its post's document, or a delete if the post may not be indexed.
 	 *
 	 * @param object $row A row as Queue::due() returned it.
-	 * @return array{row: object, document: array}
+	 * @return array{row: object, document: array}|null Null when the post could not be read.
 	 */
-	private static function item( object $row ): array {
-		$post     = 'upsert' === $row->action ? get_post( (int) $row->post_id ) : null;
-		$document = $post ? Document::build( $post ) : null;
+	private static function item( object $row ): ?array {
+		$post = self::post( $row );
+		if ( null === $post ) {
+			return null;
+		}
 
-		return null === $document ? self::delete_item( $row ) : array(
-			'row'      => $row,
-			'document' => $document,
-		);
+		$document = $post ? Document::build( $post ) : null;
+		if ( null !== $document ) {
+			return array(
+				'row'      => $row,
+				'document' => $document,
+			);
+		}
+
+		$item = self::delete_item( $row );
+		// The filter's choice, which the end of a full run has to allow for.
+		$item['row']->skipped = $post && Post_Watcher::is_indexable( $post );
+
+		return $item;
+	}
+
+	/**
+	 * Loads a row's post.
+	 *
+	 * @param object $row A row as Queue::due() returned it.
+	 * @return \WP_Post|false|null False when the post is gone, null when the database failed.
+	 */
+	private static function post( object $row ): \WP_Post|false|null {
+		global $wpdb;
+
+		$post = get_post( (int) $row->post_id );
+		if ( $post ) {
+			return $post;
+		}
+
+		return '' === $wpdb->last_error ? false : null;
 	}
 
 	/**
@@ -327,15 +451,19 @@ final class Indexer {
 	 * Turns an upsert into a delete if its post was withdrawn while the batch was being made or sent.
 	 *
 	 * @param array $item An item.
+	 * @return array|null Null when the post could not be read.
 	 */
-	private static function recheck( array $item ): array {
+	private static function recheck( array $item ): ?array {
 		if ( 'upsert' !== $item['row']->action ) {
 			return $item;
 		}
 
 		// Another process may have saved it.
 		wp_cache_delete( (int) $item['row']->post_id, 'posts' );
-		$post = get_post( (int) $item['row']->post_id );
+		$post = self::post( $item['row'] );
+		if ( null === $post ) {
+			return null;
+		}
 
 		return $post && Post_Watcher::is_indexable( $post ) ? $item : self::delete_item( $item['row'] );
 	}
@@ -351,7 +479,20 @@ final class Indexer {
 			return self::result( 0, 0, 'locked' );
 		}
 
-		$items    = array_map( array( self::class, 'recheck' ), $items );
+		$checked = array();
+		foreach ( $items as $item ) {
+			$now = self::recheck( $item );
+			if ( null === $now ) {
+				Queue::mark_retry( array( $item['row'] ), 'wprag_database_error' );
+			} else {
+				$checked[] = $now;
+			}
+		}
+		$items = $checked;
+		if ( array() === $items ) {
+			return self::result( 0, 0, 'wprag_database_error' );
+		}
+
 		$rows     = array_column( $items, 'row' );
 		$response = $client->ingest( array_column( $items, 'document' ) );
 		if ( ! is_wp_error( $response ) ) {
@@ -387,10 +528,7 @@ final class Indexer {
 		$total = self::result( 0, 0 );
 
 		foreach ( $items as $item ) {
-			$result           = self::send( $client, array( $item ) );
-			$total['sent']   += $result['sent'];
-			$total['failed'] += $result['failed'];
-			$total['error']   = $result['error'];
+			$total = self::add( $total, self::send( $client, array( $item ) ) );
 			if ( null !== $total['error'] ) {
 				break;
 			}
@@ -424,6 +562,7 @@ final class Indexer {
 		}
 
 		Queue::mark_sent( $sent );
+		self::count_skipped( count( array_filter( $sent, static fn( $row ) => ! empty( $row->skipped ) ) ) );
 		Queue::mark_retry( $unknown, 'wprag_bad_response' );
 
 		return self::result( count( $sent ), $failed, array() === $unknown ? null : 'wprag_bad_response' );
@@ -446,15 +585,75 @@ final class Indexer {
 	}
 
 	/**
+	 * Adds the counts of two results, and takes the error of the second.
+	 *
+	 * @param array $first  A result.
+	 * @param array $second A later result.
+	 */
+	private static function add( array $first, array $second ): array {
+		return self::result( $first['sent'] + $second['sent'], $first['failed'] + $second['failed'], $second['error'] );
+	}
+
+	/**
 	 * Whether the cron event is still needed.
 	 */
 	private static function has_work(): bool {
-		return Queue::counts()['pending'] > 0 || false !== get_option( self::RUN_OPTION );
+		return Queue::counts()['pending'] > 0 || null !== self::read_run();
+	}
+
+	/**
+	 * Adds posts the wprag_document filter skipped to the open run, if there is one.
+	 *
+	 * @param int $count How many.
+	 */
+	private static function count_skipped( int $count ): void {
+		$stored = $count > 0 ? self::read_run() : null;
+		if ( null === $stored ) {
+			return;
+		}
+
+		$run            = (array) maybe_unserialize( $stored );
+		$run['skipped'] = (int) ( $run['skipped'] ?? 0 ) + $count;
+		self::replace_run( $stored, maybe_serialize( $run ) );
+	}
+
+	// The open run is read and replaced past the options cache, which another process does not update.
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery
+
+	/**
+	 * Reads the open run.
+	 *
+	 * @return string|null The option as stored, or null.
+	 */
+	private static function read_run(): ?string {
+		global $wpdb;
+
+		return $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, self::RUN_OPTION ) );
+	}
+
+	/**
+	 * Replaces or deletes the open run, if it is still the same.
+	 *
+	 * @param string      $stored What read_run() returned.
+	 * @param string|null $new_value The new value, or null to delete it.
+	 */
+	private static function replace_run( string $stored, ?string $new_value ): bool {
+		global $wpdb;
+
+		$where   = array(
+			'option_name'  => self::RUN_OPTION,
+			'option_value' => $stored,
+		);
+		$changed = null === $new_value
+			? $wpdb->delete( $wpdb->options, $where )
+			: $wpdb->update( $wpdb->options, array( 'option_value' => $new_value ), $where );
+		wp_cache_delete( self::RUN_OPTION, 'options' );
+
+		return 1 === $changed;
 	}
 
 	// The lock is one row, changed by single statements that tell from the affected rows who won. The
 	// options API cannot do that: add_option() overwrites a row that another process has just added.
-	// phpcs:disable WordPress.DB.DirectDatabaseQuery
 
 	/**
 	 * Takes the lock, unless another process holds it and has shown a sign of life lately.
@@ -481,6 +680,11 @@ final class Indexer {
 
 		self::$lock = $now;
 		wp_cache_delete( self::LOCK_OPTION, 'options' );
+		if ( ! self::$guarded ) {
+			// A page that calls exit, or runs out of time or memory, skips every finally.
+			register_shutdown_function( array( self::class, 'release_on_shutdown' ) );
+			self::$guarded = true;
+		}
 
 		return true;
 	}
@@ -515,6 +719,15 @@ final class Indexer {
 		return 1 === $wpdb->query(
 			$wpdb->prepare( 'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s', $wpdb->options, $now, self::LOCK_OPTION, $old )
 		);
+	}
+
+	/**
+	 * Releases the lock if the process is ending inside a batch.
+	 */
+	public static function release_on_shutdown(): void {
+		if ( null !== self::$lock ) {
+			self::release_lock();
+		}
 	}
 
 	/**

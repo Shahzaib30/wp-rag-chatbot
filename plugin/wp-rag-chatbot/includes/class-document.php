@@ -172,6 +172,21 @@ final class Document {
 	 */
 	private static function utf8( string $text ): string {
 		// Before WordPress 6.9, wp_check_invalid_utf8() loses the whole text over one bad byte.
-		return wp_check_invalid_utf8( function_exists( 'mb_scrub' ) ? mb_scrub( $text, 'UTF-8' ) : $text, true );
+		return self::not_lost( $text, (string) wp_check_invalid_utf8( function_exists( 'mb_scrub' ) ? mb_scrub( $text, 'UTF-8' ) : $text, true ) );
+	}
+
+	/**
+	 * Returns cleaned text, unless cleaning lost all of it: an empty page must not replace a real one.
+	 *
+	 * @param string $text  The text before.
+	 * @param string $clean The text after.
+	 * @throws \UnexpectedValueException When there is nothing left.
+	 */
+	private static function not_lost( string $text, string $clean ): string {
+		if ( '' === $clean && '' !== $text ) {
+			throw new \UnexpectedValueException( 'The text is not UTF-8.' );
+		}
+
+		return $clean;
 	}
 }
