@@ -82,7 +82,7 @@ public function test_install_twice_is_harmless() { /* second call leaves a queue
 
 **Interfaces:**
 - Produces:
-  - `Options::OPTION` = `wprag_settings` (one array option, autoload off for nothing: autoload on, the key is stored separately in `wprag_api_key` with autoload off).
+  - `Options::OPTION` = `wprag_settings` (one array option, autoloaded; the key is stored separately in option `wprag_api_key`, not autoloaded).
   - `Options::defaults(): array` with exactly: `backend_url` '', `enabled` false, `color` `#1f6feb`, `greeting` "Hi! Ask me about our site.", `position` `right`, `post_types` `['page','post']`, `lead_after` 3, `lead_skippable` true, `dont_know_text` "Sorry, I could not find that on this site.", `privacy_text` "AI answers can be wrong.", `privacy_url` '', `rate_visitor_minute` 10, `rate_visitor_day` 100, `rate_ip_minute` 30, `rate_ip_day` 300, `trusted_proxies` `[]`, `delete_on_uninstall` false.
   - `Options::get( string $name ): mixed`, `Options::all(): array`, `Options::sanitize( array $input ): array` (rules below), `Options::update( array $values ): void`.
   - `Options::api_key(): string` (the `WPRAG_API_KEY` constant if defined and not empty, else option `wprag_api_key`), `Options::key_source(): string` (`constant`, `option` or `none`), `Options::key_hint(): string` (last four characters, or '' when there is no key), `Options::set_api_key( string $key ): bool` (false and no change unless `Api_Key::parse` accepts it).
