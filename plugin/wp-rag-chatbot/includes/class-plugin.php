@@ -19,5 +19,6 @@ final class Plugin {
 	 */
 	public static function boot(): void {
 		Schema::maybe_upgrade();
+		Post_Watcher::register();
 	}
 }

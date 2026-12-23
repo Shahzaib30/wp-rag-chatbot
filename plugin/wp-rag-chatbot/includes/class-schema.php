@@ -17,7 +17,7 @@ final class Schema {
 	/**
 	 * Raise this whenever a table definition changes.
 	 */
-	public const DB_VERSION = 1;
+	public const DB_VERSION = 2;
 
 	private const VERSION_OPTION = 'wprag_db_version';
 
@@ -66,6 +66,7 @@ final class Schema {
 				next_attempt_at datetime NOT NULL,
 				last_error varchar(255) NOT NULL DEFAULT '',
 				updated_at datetime NOT NULL,
+				version bigint(20) unsigned NOT NULL DEFAULT 0,
 				PRIMARY KEY  (post_id),
 				KEY status_next_attempt (status,next_attempt_at)
 			) {$options};

@@ -1,0 +1,355 @@
+<?php
+/**
+ * The queue of posts to send to, or remove from, the index.
+ *
+ * @package WPRAG
+ */
+
+namespace WPRAG;
+
+defined( 'ABSPATH' ) || exit;
+
+// The plugin's own table: it has no core API, and a cached row would defeat the version check.
+// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+/**
+ * One row per post. Times are UTC.
+ *
+ * Every write that queues a row gives it a new random version. The sender passes back the rows as due()
+ * returned them, and only a row whose version is unchanged is marked, so a post queued again while its
+ * batch was in flight stays queued.
+ */
+final class Queue {
+
+	/**
+	 * Seconds to wait after the first, second, third and fourth failure. The fifth is final.
+	 */
+	private const DELAYS = array( 60, 300, 1800, 7200 );
+
+	/**
+	 * Queues a post, replacing whatever was queued for it.
+	 *
+	 * @param int    $post_id The post.
+	 * @param string $action  Either upsert or delete.
+	 */
+	public static function enqueue( int $post_id, string $action ): void {
+		global $wpdb;
+
+		$now     = self::now();
+		$version = self::new_version();
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"INSERT INTO %i (post_id, action, status, attempts, next_attempt_at, last_error, updated_at, version)
+				VALUES (%d, %s, 'pending', 0, %s, '', %s, %d)
+				ON DUPLICATE KEY UPDATE action = %s, status = 'pending', attempts = 0, next_attempt_at = %s, last_error = '', updated_at = %s, version = %d",
+				Schema::table( 'queue' ),
+				$post_id,
+				$action,
+				$now,
+				$now,
+				$version,
+				$action,
+				$now,
+				$now,
+				$version
+			)
+		);
+	}
+
+	/**
+	 * Queues an upsert for every published, password-free post of the given types that are public.
+	 *
+	 * @param string[] $post_types Post type names.
+	 * @return int The number of posts.
+	 */
+	public static function enqueue_all( array $post_types ): int {
+		global $wpdb;
+
+		$types = array_values( array_intersect( $post_types, Post_Watcher::public_types() ) );
+		if ( array() === $types ) {
+			return 0;
+		}
+
+		$now          = self::now();
+		$version      = self::new_version();
+		$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
+		$where        = $wpdb->prepare( "post_status = 'publish' AND post_password = '' AND post_type IN ( {$placeholders} )", $types ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"INSERT INTO %i (post_id, action, status, attempts, next_attempt_at, last_error, updated_at, version)
+				SELECT ID, 'upsert', 'pending', 0, %s, '', %s, %d FROM %i WHERE {$where}" // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared above.
+				. " ON DUPLICATE KEY UPDATE action = 'upsert', status = 'pending', attempts = 0, next_attempt_at = %s, last_error = '', updated_at = %s, version = %d",
+				Schema::table( 'queue' ),
+				$now,
+				$now,
+				$version,
+				$wpdb->posts,
+				$now,
+				$now,
+				$version
+			)
+		);
+
+		// Affected rows would count an overwritten row twice.
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE {$where}", $wpdb->posts ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared above.
+	}
+
+	/**
+	 * Turns every queued post of the given types into a pending delete, in one statement.
+	 *
+	 * @param string[] $post_types Post type names.
+	 */
+	public static function delete_types( array $post_types ): void {
+		global $wpdb;
+
+		if ( array() === $post_types ) {
+			return;
+		}
+
+		$now          = self::now();
+		$placeholders = implode( ', ', array_fill( 0, count( $post_types ), '%s' ) );
+
+		// phpcs:disable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The sniff cannot count an array of replacements.
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE %i AS q INNER JOIN %i AS p ON p.ID = q.post_id
+				SET q.action = 'delete', q.status = 'pending', q.attempts = 0, q.next_attempt_at = %s, q.last_error = '', q.updated_at = %s, q.version = %d
+				WHERE p.post_type IN ( {$placeholders} )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only %s placeholders.
+				array_merge( array( Schema::table( 'queue' ), $wpdb->posts, $now, $now, self::new_version() ), array_values( $post_types ) )
+			)
+		);
+		// phpcs:enable WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+	}
+
+	/**
+	 * Whether the queue holds a row for a post.
+	 *
+	 * @param int $post_id The post.
+	 */
+	public static function has( int $post_id ): bool {
+		global $wpdb;
+
+		return null !== $wpdb->get_var( $wpdb->prepare( 'SELECT post_id FROM %i WHERE post_id = %d', Schema::table( 'queue' ), $post_id ) );
+	}
+
+	/**
+	 * Returns the pending rows whose time has come: deletes first, then the oldest.
+	 *
+	 * @param int $limit The most to return.
+	 * @return object[] Rows with post_id, action, attempts and version, all strings.
+	 */
+	public static function due( int $limit = 20 ): array {
+		global $wpdb;
+
+		return $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT post_id, action, attempts, version FROM %i WHERE status = 'pending' AND next_attempt_at <= %s
+				ORDER BY action = 'delete' DESC, updated_at, post_id LIMIT %d",
+				Schema::table( 'queue' ),
+				self::now(),
+				$limit
+			)
+		);
+	}
+
+	/**
+	 * Records that rows reached the backend: upserts are kept as sent, deletes are removed.
+	 *
+	 * @param object[] $rows Rows as due() returned them.
+	 */
+	public static function mark_sent( array $rows ): void {
+		global $wpdb;
+
+		foreach ( $rows as $row ) {
+			if ( 'delete' === $row->action ) {
+				$wpdb->delete( Schema::table( 'queue' ), self::unchanged( $row ), array( '%d', '%d' ) );
+				continue;
+			}
+
+			self::change(
+				$row,
+				array(
+					'status'     => 'sent',
+					'attempts'   => 0,
+					'last_error' => '',
+					'updated_at' => self::now(),
+				)
+			);
+		}
+	}
+
+	/**
+	 * Records a failure that may pass: each waits longer, and the fifth marks the row failed.
+	 *
+	 * @param object[] $rows  Rows as due() returned them.
+	 * @param string   $error What went wrong, shown to administrators.
+	 */
+	public static function mark_retry( array $rows, string $error ): void {
+		foreach ( $rows as $row ) {
+			$attempts = (int) $row->attempts + 1;
+			$delay    = self::DELAYS[ min( $attempts, count( self::DELAYS ) ) - 1 ];
+
+			self::change(
+				$row,
+				array(
+					'status'          => $attempts > count( self::DELAYS ) ? 'failed' : 'pending',
+					'attempts'        => $attempts,
+					'next_attempt_at' => gmdate( 'Y-m-d H:i:s', time() + $delay ),
+					'last_error'      => self::clip( $error ),
+					'updated_at'      => self::now(),
+				)
+			);
+		}
+	}
+
+	/**
+	 * Records a failure that retrying cannot fix.
+	 *
+	 * @param object $row   A row as due() returned it.
+	 * @param string $error What went wrong, shown to administrators.
+	 */
+	public static function mark_failed( object $row, string $error ): void {
+		self::change(
+			$row,
+			array(
+				'status'     => 'failed',
+				'last_error' => self::clip( $error ),
+				'updated_at' => self::now(),
+			)
+		);
+	}
+
+	/**
+	 * Makes failed rows pending again.
+	 *
+	 * @param int|null $post_id One post, or null for all.
+	 * @return int The number of rows.
+	 */
+	public static function retry_failed( ?int $post_id = null ): int {
+		global $wpdb;
+
+		$now    = self::now();
+		$values = array(
+			'status'          => 'pending',
+			'attempts'        => 0,
+			'next_attempt_at' => $now,
+			'last_error'      => '',
+			'updated_at'      => $now,
+			'version'         => self::new_version(),
+		);
+		$where  = array( 'status' => 'failed' );
+		if ( null !== $post_id ) {
+			$where['post_id'] = $post_id;
+		}
+
+		return (int) $wpdb->update( Schema::table( 'queue' ), $values, $where );
+	}
+
+	/**
+	 * Returns the number of rows in each status.
+	 *
+	 * @return array{pending: int, sent: int, failed: int}
+	 */
+	public static function counts(): array {
+		global $wpdb;
+
+		$counts = array(
+			'pending' => 0,
+			'sent'    => 0,
+			'failed'  => 0,
+		);
+		foreach ( $wpdb->get_results( $wpdb->prepare( 'SELECT status, COUNT(*) AS total FROM %i GROUP BY status', Schema::table( 'queue' ) ) ) as $row ) {
+			$counts[ $row->status ] = (int) $row->total;
+		}
+
+		return $counts;
+	}
+
+	/**
+	 * Returns failed rows, the latest first.
+	 *
+	 * @param int $limit The most to return.
+	 * @return object[] Rows with post_id, action, attempts, last_error and updated_at.
+	 */
+	public static function failed( int $limit = 50 ): array {
+		global $wpdb;
+
+		return $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT post_id, action, attempts, last_error, updated_at FROM %i WHERE status = 'failed' ORDER BY updated_at DESC, post_id LIMIT %d",
+				Schema::table( 'queue' ),
+				$limit
+			)
+		);
+	}
+
+	/**
+	 * Returns the ids of every post that belongs in the index, whatever its row's status.
+	 *
+	 * @return string[]
+	 */
+	public static function valid_ids(): array {
+		global $wpdb;
+
+		return $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM %i WHERE action = 'upsert' ORDER BY post_id", Schema::table( 'queue' ) ) );
+	}
+
+	/**
+	 * Empties the queue.
+	 */
+	public static function forget_all(): void {
+		global $wpdb;
+
+		$wpdb->query( $wpdb->prepare( 'DELETE FROM %i', Schema::table( 'queue' ) ) );
+	}
+
+	/**
+	 * Updates a row that has not been queued again since it was read.
+	 *
+	 * @param object $row    A row as due() returned it.
+	 * @param array  $values New values by column.
+	 */
+	private static function change( object $row, array $values ): void {
+		global $wpdb;
+
+		$wpdb->update( Schema::table( 'queue' ), $values, self::unchanged( $row ), null, array( '%d', '%d' ) );
+	}
+
+	/**
+	 * The condition that matches a row only while it is as it was read.
+	 *
+	 * @param object $row A row as due() returned it.
+	 */
+	private static function unchanged( object $row ): array {
+		// Integers, not strings: MySQL compares a bigint with a string as a float, which is not exact.
+		return array(
+			'post_id' => (int) $row->post_id,
+			'version' => (int) $row->version,
+		);
+	}
+
+	/**
+	 * A number no earlier write of a row will have had, even of a row since removed.
+	 */
+	private static function new_version(): int {
+		return random_int( 1, PHP_INT_MAX );
+	}
+
+	/**
+	 * Cuts an error message to the column's length.
+	 *
+	 * @param string $error The message.
+	 */
+	private static function clip( string $error ): string {
+		return mb_substr( mb_scrub( $error, 'UTF-8' ), 0, 255, 'UTF-8' );
+	}
+
+	/**
+	 * The current time in UTC, as stored.
+	 */
+	private static function now(): string {
+		return gmdate( 'Y-m-d H:i:s' );
+	}
+}

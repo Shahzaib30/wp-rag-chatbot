@@ -55,7 +55,8 @@ class WPRAG_Isolation_Test extends WPRAG_TestCase {
 	}
 
 	private function queue_post( int $post_id ): void {
-		$GLOBALS['wpdb']->insert(
+		// Replace, not insert: saving a post has queued it already.
+		$GLOBALS['wpdb']->replace(
 			\WPRAG\Schema::table( 'queue' ),
 			array(
 				'post_id'         => $post_id,

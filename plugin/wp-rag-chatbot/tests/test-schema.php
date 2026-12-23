@@ -23,7 +23,7 @@ class WPRAG_Schema_Test extends WPRAG_TestCase {
 		\WPRAG\Schema::install();
 
 		$this->assertSame(
-			array( 'post_id', 'action', 'status', 'attempts', 'next_attempt_at', 'last_error', 'updated_at' ),
+			array( 'post_id', 'action', 'status', 'attempts', 'next_attempt_at', 'last_error', 'updated_at', 'version' ),
 			$this->columns( 'queue' )
 		);
 		$this->assertSame( array( 'bucket', 'window_start', 'hits' ), $this->columns( 'rate' ) );
@@ -51,6 +51,17 @@ class WPRAG_Schema_Test extends WPRAG_TestCase {
 			$this->assertTrue( $this->table_exists( \WPRAG\Schema::table( $name ) ), $name );
 		}
 		$this->assertSame( \WPRAG\Schema::DB_VERSION, (int) get_option( 'wprag_db_version' ) );
+	}
+
+	public function test_maybe_upgrade_adds_the_version_column_to_an_older_queue() {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange -- Recreating the old table.
+		$wpdb->query( $wpdb->prepare( 'ALTER TABLE %i DROP COLUMN version', \WPRAG\Schema::table( 'queue' ) ) );
+		update_option( 'wprag_db_version', 1 );
+
+		\WPRAG\Schema::maybe_upgrade();
+
+		$this->assertContains( 'version', $this->columns( 'queue' ) );
 	}
 
 	public function test_maybe_upgrade_does_nothing_when_version_matches() {
