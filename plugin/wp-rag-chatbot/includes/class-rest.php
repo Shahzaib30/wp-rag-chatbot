@@ -16,10 +16,11 @@ use WP_REST_Server;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * The only routes an anonymous visitor's browser calls: one opens a session, one hands out a chat pass.
+ * The only routes an anonymous visitor's browser calls: one opens a session, one hands out a chat pass,
+ * one takes a lead.
  * Every pass pays for one message at the site owner's cost, so the rate limits here are what stops abuse.
  *
- * Neither route uses X-WP-Nonce: without it WordPress treats a REST request as logged out.
+ * No route uses X-WP-Nonce: without it WordPress treats a REST request as logged out.
  */
 final class Rest {
 
@@ -31,6 +32,12 @@ final class Rest {
 	 * The most /session calls, and the most /pass calls without a valid session, from one address in a minute.
 	 */
 	private const OPEN_LIMIT = 60;
+
+	/**
+	 * The most leads from one visitor, and from one address, in an hour.
+	 */
+	private const LEAD_VISITOR_LIMIT = 5;
+	private const LEAD_IP_LIMIT      = 20;
 
 	/**
 	 * Hooks the routes, their response headers and the daily cleaning.
@@ -55,7 +62,7 @@ final class Rest {
 	}
 
 	/**
-	 * Adds the two public routes.
+	 * Adds the three public routes.
 	 */
 	public static function register_routes(): void {
 		register_rest_route(
@@ -73,6 +80,15 @@ final class Rest {
 			array(
 				'methods'             => WP_REST_Server::CREATABLE,
 				'callback'            => array( self::class, 'pass' ),
+				'permission_callback' => '__return_true',
+			)
+		);
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/lead',
+			array(
+				'methods'             => WP_REST_Server::CREATABLE,
+				'callback'            => array( self::class, 'lead' ),
 				'permission_callback' => '__return_true',
 			)
 		);
@@ -167,13 +183,9 @@ final class Rest {
 			return self::disabled();
 		}
 
-		$vid = Visitor::id();
-		if ( null === $vid ) {
-			return self::refuse( 'wprag_no_session', __( 'Your chat session has ended. Please open the chat again.', 'wp-rag-chatbot' ) );
-		}
-
-		if ( ! wp_verify_nonce( (string) $request->get_header( 'X-WPRAG-Nonce' ), self::nonce_action( $vid ) ) ) {
-			return self::refuse( 'wprag_bad_nonce', __( 'Your chat session has expired. Please open the chat again.', 'wp-rag-chatbot' ) );
+		$vid = self::visitor( $request );
+		if ( is_wp_error( $vid ) ) {
+			return $vid;
 		}
 
 		$cid = self::conversation_id( (string) $request->get_body() );
@@ -199,6 +211,63 @@ final class Rest {
 			'cid'      => $cid,
 			'chat_url' => Options::backend_url() . '/v1/chat',
 		);
+	}
+
+	/**
+	 * POST /lead: stores the name and email address a visitor leaves. Nothing of it goes to the backend.
+	 *
+	 * @param WP_REST_Request $request The request.
+	 */
+	public static function lead( WP_REST_Request $request ): WP_REST_Response|WP_Error {
+		if ( ! self::is_available() ) {
+			return self::disabled();
+		}
+
+		$vid = self::visitor( $request );
+		if ( is_wp_error( $vid ) ) {
+			return $vid;
+		}
+
+		$json = json_decode( (string) $request->get_body() );
+		if ( ! is_object( $json ) ) {
+			return self::bad_request();
+		}
+
+		// Checked before counting, so that a mistyped address does not use up the hour.
+		$lead = Leads::validate( array( 'visitor_id' => $vid ) + (array) $json );
+		if ( is_wp_error( $lead ) ) {
+			return $lead;
+		}
+
+		if ( ! Rate_Limiter::hit( 'lead_visitor:' . $vid, self::LEAD_VISITOR_LIMIT, HOUR_IN_SECONDS )
+			|| ! Rate_Limiter::hit( 'lead_ip:' . Visitor::ip_hash(), self::LEAD_IP_LIMIT, HOUR_IN_SECONDS ) ) {
+			return self::rate_limited( HOUR_IN_SECONDS );
+		}
+
+		$id = Leads::create( $lead );
+		if ( is_wp_error( $id ) ) {
+			return new WP_Error( 'wprag_not_saved', __( 'Your details could not be saved. Please try again.', 'wp-rag-chatbot' ), array( 'status' => 500 ) );
+		}
+
+		return new WP_REST_Response( array( 'ok' => true ), 201 );
+	}
+
+	/**
+	 * Returns the visitor's id when the request has the cookie and the nonce that goes with it.
+	 *
+	 * @param WP_REST_Request $request The request.
+	 */
+	private static function visitor( WP_REST_Request $request ): string|WP_Error {
+		$vid = Visitor::id();
+		if ( null === $vid ) {
+			return self::refuse( 'wprag_no_session', __( 'Your chat session has ended. Please open the chat again.', 'wp-rag-chatbot' ) );
+		}
+
+		if ( ! wp_verify_nonce( (string) $request->get_header( 'X-WPRAG-Nonce' ), self::nonce_action( $vid ) ) ) {
+			return self::refuse( 'wprag_bad_nonce', __( 'Your chat session has expired. Please open the chat again.', 'wp-rag-chatbot' ) );
+		}
+
+		return $vid;
 	}
 
 	/**
