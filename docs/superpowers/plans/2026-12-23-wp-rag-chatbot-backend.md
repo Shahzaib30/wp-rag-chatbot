@@ -84,7 +84,7 @@ Fixed here because several tasks and plan 2 depend on it.
 
 **Pass:** `<p>.<s>` where `p` is base64url without padding of compact JSON `{"kid","jti","vid","cid","iat","exp"}`, and `s` is base64url without padding of `HMAC-SHA256(pass key, p as ASCII bytes)`. `jti`, `vid` and `cid` are UUID strings. `iat` and `exp` are integer Unix seconds with `exp - iat <= 60`.
 
-**Errors:** every non-2xx JSON response is `{"error": {"code": "<code>", "message": "<text>"}}`. Codes: `invalid_key` 401, `invalid_pass` 401, `pass_used` 409, `origin_not_allowed` 403, `forbidden` 403, `quota_exceeded` 429, `too_many_chats` 429, `message_too_long` 422, `too_large` 413, `not_found` 404, `key_limit` 409, `invalid_request` 422.
+**Errors:** every non-2xx JSON response is `{"error": {"code": "<code>", "message": "<text>"}}`. Codes: `invalid_key` 401, `invalid_pass` 401, `pass_used` 409, `origin_not_allowed` 403, `forbidden` 403, `quota_exceeded` 429, `too_many_chats` 429, `message_too_long` 422, `too_large` 413, `not_found` 404, `key_limit` 409, `invalid_request` 422, `internal_error` 500, `not_ready` 503, `model_unavailable` (stream `error` event only).
 
 **Chat request:** `POST /v1/chat` with JSON `{"pass": "...", "message": "..."}`. The response is `text/event-stream`.
 
