@@ -16,7 +16,7 @@ from wprag.models import (
     UsedPass,
 )
 
-CONTENT = (Document, Chunk, IngestJob, Conversation, Message, UsedPass)
+CONTENT = (Document, Chunk, IngestJob, Conversation, Message)
 
 
 async def count(site, model) -> int:
@@ -129,16 +129,34 @@ async def test_site_data_delete_scope(
     (a, key_a), (b, key_b) = two_sites_with_keys
     await fill(client, a, key_a, indexed_document, conversation_on)
     await fill(client, b, key_b, indexed_document, conversation_on)
-    before = [await count(b, model) for model in CONTENT]
+    kept = (*CONTENT, UsedPass)
+    before = [await count(b, model) for model in kept]
     assert all(before)
 
     r = await client.delete("/v1/site-data", headers=auth(key_a))
 
     assert r.status_code == 204 and not r.content
     assert [await count(a, model) for model in CONTENT] == [0] * len(CONTENT)
-    assert [await count(b, model) for model in CONTENT] == before
+    assert [await count(b, model) for model in kept] == before
+    # Kept until they expire: a pass spent just before the delete must stay spent.
+    assert await count(a, UsedPass) == 1
     assert await count(a, UsageDaily) == 1
     assert (await client.get("/v1/ping", headers=auth(key_a))).status_code == 200
+
+
+async def test_a_used_pass_stays_used_after_site_data_delete(
+    chat_client, indexed_site_with_key, make_pass
+):
+    site, key = indexed_site_with_key
+    body = {"pass": make_pass(site, key), "message": "Do you ship to the EU?"}
+    headers = {"Origin": site.allowed_origins[0]}
+    assert (await chat_client.post("/v1/chat", headers=headers, json=body)).status_code == 200
+
+    assert (await chat_client.delete("/v1/site-data", headers=auth(key))).status_code == 204
+
+    r = await chat_client.post("/v1/chat", headers=headers, json=body)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "pass_used"
+    assert await count(site, Conversation) == 0
 
 
 async def test_site_data_delete_stops_a_running_job(
